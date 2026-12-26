@@ -1,4 +1,6 @@
 import {env} from 'cloudflare:workers';
+import {runInDurableObject} from 'cloudflare:test';
+import type {RealSinkMonitorDO} from './fixtures/worker.mjs';
 import {afterEach,beforeEach,describe,expect,it,vi} from 'vitest';
 import {deliverMonitorAlert} from '../src/alert-sink.mjs';
 
@@ -32,6 +34,30 @@ describe('workerd runtime compatibility of the real delivery path',()=>{
   await expect(deliverMonitorAlert({ALERT_BOT_TOKEN:TOKEN,ALERT_DESTINATION_ID:CHAT},message)).rejects.toThrow('NOTIFICATION_DELIVERY_FAILED');
   reply(()=>Response.json({ok:true,result:{chat:{id:99}}}));
   await expect(deliverMonitorAlert({ALERT_BOT_TOKEN:TOKEN,ALERT_DESTINATION_ID:CHAT},message)).rejects.toThrow('NOTIFICATION_DELIVERY_FAILED');
+ });
+ it('confirms a slow scan advisory through the private sink without replacing incident delivery state',async()=>{
+  const monitor=env.SINK_MONITOR.getByName('capacity-sink');
+  await monitor.setup();
+  await monitor.arm();
+  telegramOk();
+  telegramOk();
+  await runInDurableObject<RealSinkMonitorDO,void>(monitor,async instance=>{
+   const collect=instance.hooks.collect;
+   const start=Date.now();
+   let now=start;
+   instance.hooks.now=()=>now;
+   instance.hooks.collect=async()=>{
+    const snapshot=await collect();
+    now=start+4000;
+    return snapshot;
+   };
+   await instance.due();
+  });
+  await expect.poll(async()=> (await monitor.capacity()).state?.delivered).toBe(true);
+  expect(seen).toHaveLength(2);
+  expect(seen[1].body).toMatchObject({chat_id:CHAT,text:expect.stringContaining('4000 ms of its 5000 ms limit')});
+  expect((await monitor.inspect()).notification.key).toBe('healthy');
+  await monitor.stop();
  });
  it('a completed healthy generation is delivered through the service binding and recorded durably',async()=>{
   const monitor=env.SINK_MONITOR.getByName('real-sink');

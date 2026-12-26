@@ -12,13 +12,22 @@ export class TestMonitorDO extends MonitorDO {
    this.writeMeta('collections',this.readMeta('collections',0)+1);
    const mode=this.readMeta('mode','healthy');if(mode==='failure')throw Error('synthetic read failure');
    if(mode==='slow')await new Promise(resolve=>setTimeout(resolve,50));
-   const snapshot=fixture().snapshot;snapshot.observedAt.timestamp=String(this.hooks.now()/1000);return snapshot;
-  },send:async message=>{if(this.readMeta('mode')==='delivery-stalled')await new Promise(()=>{});if(this.readMeta('mode')==='delivery-failed')throw Error('synthetic send failure');this.writeMeta('sent',[...this.readMeta('sent',[]),message]);}};
+   this.writeMeta('clock',this.hooks.now()+this.readMeta('scanMs',0));
+   const snapshot=fixture().snapshot;snapshot.observedAt.timestamp=String(Math.floor(this.hooks.now()/1000));return snapshot;
+  },send:async message=>{
+   if(message.startsWith('Shadow Arc MAINNET monitor capacity warning')){
+    this.writeMeta('advisoryAttempts',this.readMeta('advisoryAttempts',0)+1);
+    if(this.readMeta('advisoryMode')==='stall')await new Promise(()=>{});
+    if(this.readMeta('advisoryMode')==='fail')throw Error('synthetic advisory failure');
+   }
+   if(this.readMeta('mode')==='delivery-stalled')await new Promise(()=>{});if(this.readMeta('mode')==='delivery-failed')throw Error('synthetic send failure');this.writeMeta('sent',[...this.readMeta('sent',[]),message]);}};
  }
  async attempt(action,...args){try{return {result:await this[action](...args)};}catch(error){return {error:error.message};}}
  async setup(){const context=this.hooks.context();const hash=s=>createHash('sha256').update(s).digest('hex');return this.initialize(hash(`${context.manifestHash}:${context.baselineHash}`),[],hash(canonicalJson([])));}
  async importExport(view){const context=this.hooks.context();const hash=s=>createHash('sha256').update(s).digest('hex');const inventory=hash(canonicalJson(view.records.map(r=>({name:r.name,sha256:hash(r.bytes)})).sort((a,b)=>a.name.localeCompare(b.name))));return this.initialize(hash(`${context.manifestHash}:${context.baselineHash}`),view.records,inventory,view.notification??undefined);}
  async advance(ms=60000){this.writeMeta('clock',this.hooks.now()+ms);await this.ctx.storage.sync();}
+ async scanDuration(ms,advisoryMode='ok'){this.writeMeta('scanMs',ms);this.writeMeta('advisoryMode',advisoryMode);}
+ async capacity(){await this.ctx.storage.sync();return {attempts:this.readMeta('advisoryAttempts',0),state:this.readMeta('capacityAdvisory')};}
  async mode(value){if(!['healthy','failure','slow','delivery-failed','delivery-stalled'].includes(value))throw Error('invalid test mode');this.writeMeta('mode',value);await this.ctx.storage.sync();}
  async interruptedLock(age=300000){const lock={token:'synthetic-interrupted-token',startedAt:new Date(this.hooks.now()-age).toISOString()};const bytes=JSON.stringify(lock);this.backend.write('runner.lock',bytes);await this.ctx.storage.sync();return createHash('sha256').update(bytes).digest('hex');}
  async incident(){return this.backend.has('hold.json')?JSON.parse(this.backend.read('hold.json')).incidentId:null;}
