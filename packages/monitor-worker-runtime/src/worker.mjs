@@ -12,6 +12,7 @@ import {createReadonlyTransport} from '../../rpc-read-websocket/src/transport.ts
 import {websocketConnector} from '../../provider-worker-runtime/src/worker-socket.ts';
 const hash=bytes=>createHash('sha256').update(bytes).digest('hex');
 const binding=context=>hash(`${context.manifestHash}:${context.baselineHash}`);
+const CAPACITY_RETRY_MS=10*60*1000;
 const HOLD=Object.freeze({ok:false,hold:true,status:'hold',reason:'monitor-configuration-or-state-unavailable'});
 async function boundedDelivery(send,message){
  let timer;
@@ -71,6 +72,26 @@ export class MonitorDO extends DurableObject {
     send:message=>boundedDelivery(this.hooks.send,message),save:async value=>{this.writeMeta('notification',value);await this.ctx.storage.sync();}});
   }finally{this.notificationInFlight=false;}
  }
+ // Keep this advisory independent of incident suppression, recovery and admission.
+ // A scan's own timing includes collection. Never reuse usage from an earlier run.
+ capacityAdvisory=async(context,result)=>{
+  const timeout=context.baseline.policy.runTimeoutMs;
+  const elapsed=Date.parse(result.completedAt)-Date.parse(result.startedAt);
+  if(!Number.isSafeInteger(elapsed)||elapsed<Math.ceil(timeout*0.75)||elapsed>timeout)return;
+  if(!this.readMeta('schedule')?.enabled)return;
+  const now=this.hooks.now();
+  const previous=this.readMeta('capacityAdvisory');
+  if(previous?.baselineHash===context.baselineHash&&(previous.delivered||previous.retryAt>now))return;
+  // Reserve the retry window before delivery, including across eviction or a timeout.
+  this.writeMeta('capacityAdvisory',{baselineHash:context.baselineHash,retryAt:now+CAPACITY_RETRY_MS});
+  await this.ctx.storage.sync();
+  const message='Shadow Arc MAINNET monitor capacity warning\n'+
+   `The last healthy scan took ${elapsed} ms of its ${timeout} ms limit. `+
+   'Check RPC latency and prepare a verified history checkpoint renewal. Admission rules are unchanged.';
+  await boundedDelivery(this.hooks.send,message);
+  this.writeMeta('capacityAdvisory',{baselineHash:context.baselineHash,delivered:true});
+  await this.ctx.storage.sync();
+ }
  async watchdog(){
   const context=this.context();
   const schedule=this.readMeta('schedule');
@@ -99,7 +120,12 @@ export class MonitorDO extends DurableObject {
    await this.ctx.storage.sync();
    let notification;try{notification=await this.notify(context);}catch{notification={sent:false,reason:'delivery-failed'};}
    if(this.readMeta('schedule')?.enabled){const due=Math.max(next.nextDue,this.hooks.now()+1000);this.writeMeta('schedule',{...next,nextDue:due});await this.ctx.storage.setAlarm(due);}else await this.ctx.storage.deleteAlarm();
-   await this.ctx.storage.sync();return {result,notification};
+   await this.ctx.storage.sync();
+   if(result.ok===true&&result.hold===false&&result.status==='healthy'){
+    // The next alarm is durable. Never wait on the alert sink in this generation.
+    this.ctx.waitUntil(this.capacityAdvisory(context,result).catch(()=>{}));
+   }
+   return {result,notification};
   }finally{this.inFlight=false;}
  }
  async admissionState(){

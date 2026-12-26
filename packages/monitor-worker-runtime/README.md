@@ -18,6 +18,12 @@ Interrupted lock recovery requires a stopped, drained monitor, the exact retaine
 
 A separate one minute Cron Trigger checks the armed monitor even if its Durable Object alarm stops running. It restores a missing alarm only when no scan or retained lock exists, using the existing schedule and policy. It uses the same deduplicated Telegram delivery path to report stale observations and distinguishes expired locks from ordinary scans. The watchdog does not collect chain data itself or recover a retained lock. Enable the trigger on the deployed monitor configuration when rolling out the Worker.
 
+## Scan capacity warning
+
+A completed healthy scan that uses at least 75 percent of the configured runtime sends a maintenance warning through the private alert sink. For a 120 second limit, the threshold is 90 seconds. Check RPC latency and follow the [history renewal procedure](../../ops/HISTORY_RENEWAL.md) before the monitor runs out of time. The warning cannot identify the cause of a slow scan.
+
+The monitor saves the next alarm before starting delivery in the background. A separate durable record suppresses further warnings for that baseline after confirmed delivery, even across eviction. Failed attempts wait at least ten minutes and retry only on a qualifying healthy scan. The same five second delivery deadline applies. A lost acknowledgement can cause a later duplicate. The record stays in the monitor object, outside the admission records and incident notification export. A new object starts with its own warning state. The warning sends only timings and maintenance instructions. It cannot change the heartbeat, clear an incident, or approve a new checkpoint.
+
 ## Configuration and validation
 
 The checked in configuration has no approved identity, read credential, alert destination, alert service or public route. It cannot become healthy without explicit operator setup. `RPC_WSS_URL` must be supplied as a secret binding. `wrangler.alerts.jsonc` defines that separate private `AlertSink` entrypoint. Only that script receives `ALERT_BOT_TOKEN` and its fixed `ALERT_DESTINATION_ID`. The monitor receives the destination identifier and private service binding, never the token. It accepts bounded monitor text, preserves the existing Telegram acknowledgement checks and bounds response size. Absence or failure leaves delivery unsent. Notification delivery is independent of healthy admission.
