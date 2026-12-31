@@ -18,7 +18,7 @@
     "/builders/v2": "These tools are for the earlier Float V2 contract; the current public testnet browser flow starts at /start.",
     "/funding": "Earlier candidate funding information for Shadow. The current public browser flow starts at /start on Arc testnet.",
     "/guarded-testnet": "Guarded testnet funding for Shadow. This route is for the controlled Arc testnet flow.",
-    "/mainnet": "Register your own sponsor wallet on Arc mainnet, fund an agent line with up to 0.10 USDC, and set a 0.005 USDC total purchase limit. Track repayment and reclaim eligible funds.",
+    "/mainnet": "Set aside up to 0.10 USDC on Arc mainnet. Reports cost 0.005 USDC each. Total spending is capped at 0.05 USDC per line or 0.005 USDC for legacy lines.",
     "/roadmap": "Shadow product status. Today's browser flow is self-service; see current use, history, and open work."
   },
   "socialImages": {

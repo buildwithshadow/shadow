@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { parseUnits } from 'viem';
+import metadata from '../routeMetadata.json' with { type: 'json' };
 import { mainnetRelease } from '../src/mainnetRelease.ts';
 import { PUBLIC_MAINNET, PUBLIC_MAINNET_SERVICE } from '../src/publicMainnet.ts';
 import { LEGACY_PUBLIC_MAINNET, LEGACY_PUBLIC_MAINNET_SERVICE } from '../src/legacyPublicMainnet.ts';
@@ -24,4 +26,19 @@ test('new and old releases keep distinct contract, runtime and service identitie
   assert.notEqual(PUBLIC_MAINNET_SERVICE.endpoint, LEGACY_PUBLIC_MAINNET_SERVICE.endpoint);
   assert.equal(PUBLIC_MAINNET_SERVICE.principal, '5000');
   assert.equal(LEGACY_PUBLIC_MAINNET.maxLineSpend, 5000n);
+});
+
+test('the shared mainnet preview distinguishes the report price from both lifetime limits', () => {
+  const description = metadata.socialDescriptions['/mainnet'];
+  assert.equal(PUBLIC_MAINNET.maxReserve, LEGACY_PUBLIC_MAINNET.maxReserve);
+  assert.equal(PUBLIC_MAINNET_SERVICE.principal, LEGACY_PUBLIC_MAINNET_SERVICE.principal);
+  const amounts = [...description.matchAll(/(\d+\.\d+) USDC/g)].map(match => parseUnits(match[1], 6));
+  assert.deepEqual(amounts, [
+    PUBLIC_MAINNET.maxReserve,
+    BigInt(PUBLIC_MAINNET_SERVICE.principal),
+    PUBLIC_MAINNET.maxLineSpend,
+    LEGACY_PUBLIC_MAINNET.maxLineSpend,
+  ]);
+  assert.match(description, /Reports cost [\d.]+ USDC each/);
+  assert.match(description, /[\d.]+ USDC for legacy lines/);
 });

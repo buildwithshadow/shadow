@@ -54,9 +54,10 @@ export function PublicPurchase({ account, correctNetwork, deployment, service, c
   const route = useRef(location.key);
   const routeGeneration = useRef(0);
   if (route.current !== location.key) { route.current = location.key; routeGeneration.current++; }
-  const currentView = useRef({ active, correctNetwork, busy, account, deployment });
-  currentView.current = { active, correctNetwork, busy, account, deployment };
+  const currentView = useRef({ active, correctNetwork, busy, account, deployment, fundingPending });
+  currentView.current = { active, correctNetwork, busy, account, deployment, fundingPending };
   const dialog = useRef<HTMLDialogElement>(null);
+  const purchaseError = useRef<HTMLParagraphElement>(null);
   const inFlight = useRef(false);
   const visible = useRef(active);
   visible.current = active;
@@ -147,7 +148,10 @@ export function PublicPurchase({ account, correctNetwork, deployment, service, c
   const paidPending = Boolean(record && !refused && record.stage !== 'delivered' && receiptChecked && receiptCheck?.status === 2);
   useEffect(() => {
     if (reviewing && record && signable && !dialog.current?.open) dialog.current?.showModal();
-    else if (!reviewing || !record || !signable) dialog.current?.close();
+    else if ((!reviewing || !record || !signable) && dialog.current?.open) {
+      dialog.current.close();
+      if (visible.current) purchaseError.current?.focus();
+    }
   }, [record?.intent.digest, reviewing, signable]);
   useEffect(() => { if (!active) setReviewing(false); }, [active]);
 
@@ -223,6 +227,10 @@ export function PublicPurchase({ account, correctNetwork, deployment, service, c
         if (revision.current === current && visible.current) setReviewing(true);
       } else if (kind === 'submit') {
         if (!record || !receiptCheckKey) return;
+        const generation = routeGeneration.current;
+        const isCurrent = () => revision.current === current && routeGeneration.current === generation &&
+          visible.current && currentView.current.account === account && currentView.current.deployment === deployment &&
+          currentView.current.correctNetwork && !currentView.current.fundingPending && Boolean(dialog.current?.open);
         const receiptStatus = Number(await client.readContract({ address: deployment.address, abi: candidateFundingAbi, functionName: 'receiptStatus', args: [record.intent.digest] }));
         updateReceipt({ key: receiptCheckKey, status: receiptStatus });
         if (receiptStatus === 1) {
@@ -237,11 +245,11 @@ export function PublicPurchase({ account, correctNetwork, deployment, service, c
           return;
         }
         const freshLine = await client.readContract({address:deployment.address,abi:candidateFundingAbi,functionName:'getLine',args:[record.intent.typedData.message.lineId]});
-        if (revision.current !== current || !visible.current || currentView.current.account !== account || currentView.current.deployment !== deployment || !currentView.current.correctNetwork) return;
+        if (!isCurrent()) return;
         const freshState = Number((freshLine as {state:bigint}).state);
         setSigningLineCheck({key:receiptCheckKey,state:freshState});
         if (freshState !== 1) throw new Error('Funding line is not open. No signature was requested.');
-        await engine.submit(record.intent.digest);
+        await engine.submit(record.intent.digest, { isCurrent });
         if (revision.current === current) { setReviewing(false); setNotice('Transaction requested. Check payment and recover the result below; do not submit a new purchase.'); }
       } else if (kind === 'recover') {
         if (record) resetRecoverySession(`${deployment.chainId}:${deployment.address}:${deployment.runtimeHash}:${account}:${record.intent.digest}`);
@@ -337,6 +345,7 @@ export function PublicPurchase({ account, correctNetwork, deployment, service, c
   const blocker = !account ? (completedView ? null : 'Connect the agent wallet to continue.') : !correctNetwork ? `Switch to ${network} to continue.`
     : busy ? busy : earlierReadPending && !inFlight.current ? 'Another operation for this wallet is finishing. The original purchase will be checked afterward.' : recordLineClosed ? 'This line is closed. Check the original payment or view its saved report; no new purchase can be signed.' : fundingPending ? 'Resolve the saved funding transaction before a new purchase. You can still check payment and recover or archive this purchase.' : reviewable && (!signingLineVerified || signingLineCheck?.state !== 1) ? 'Verify that the funding line is open before wallet review. If the check failed, refresh this page; payment recovery remains available.' : checkingStatus ? 'Confirm the saved purchase status before wallet review.' : authorizationExpired && reviewable && !paidPending ? 'This authorization has expired. Check and clear the original purchase before reviewing another.' : paidPending ? 'A payment receipt is recorded. Check payment and recover the result before continuing.' : setup.error || null;
   const message = record?.intent.typedData.message;
+  const errorAlert = error && <p ref={purchaseError} className="fundingError" role="alert" tabIndex={-1}>{error}</p>;
   return <section className="fundingPanel purchasePanel" aria-labelledby="purchase-title">
     <h2 id="purchase-title">{completedView ? 'Reports from your completed line' : 'Buy a service with your agent’s budget'}</h2>
     {completedView ? <p>{service.name}. Opening a saved report does not send a payment.</p> : <p>{service.name} · {formatUnits(BigInt(service.principal), 6)} {currency}. {service.requestKind === 'arc-wallet' ? 'Receive a report of your connected wallet’s USDC balance, checked at a confirmed block using two RPC providers.' : 'Receive a report verifying a recorded Shadow payment and repayment. This test service uses public transaction data.'}</p>}
@@ -361,6 +370,7 @@ export function PublicPurchase({ account, correctNetwork, deployment, service, c
       {authorizationExpired && !paidPending && !refused && record.stage !== 'delivered' && <p className="fundingCallout">This authorization has expired. Check the original purchase before trying again. Clearing it verifies the confirmed payment status and never sends a payment.</p>}
       <dl className="fundingDetails"><div><dt>Line</dt><dd><code>{message?.lineId}</code></dd></div><div><dt>Purchase ID</dt><dd><code>{record.intent.digest}</code></dd></div></dl>
       {record.txHash && <a href={`${chain.blockExplorers.default.url}/tx/${record.txHash}`} target="_blank" rel="noreferrer">View original transaction</a>}
+      {errorAlert}
       <div className="fundingActions">
         {reviewable && !refused && <button type="button" disabled={disabled || !signable} aria-describedby={(disabled || !signable) && blocker ? 'purchase-blocker' : undefined} onClick={() => setReviewing(true)}>Review saved purchase</button>}
         <button type="button" disabled={recoveryDisabled} aria-describedby={recoveryDisabled && blocker ? 'purchase-blocker' : undefined} onClick={() => void action('recover')}>Check payment & recover result</button>
@@ -368,7 +378,7 @@ export function PublicPurchase({ account, correctNetwork, deployment, service, c
       </div>
       <p>Recovery never resends a payment. An unknown payment remains held until confirmed or its unpaid authorization has expired. Repay debt and reclaim eligible funds under “Manage a line.”</p>
     </>}
-    <div aria-live="polite">{notice && <p role="status">{notice}</p>}{error && <p className="fundingError" role="alert">{error}</p>}{signingLineError && <p className="fundingError" role="alert">{signingLineError}</p>}</div>
+    <div aria-live="polite">{notice && <p role="status">{notice}</p>}{!record && errorAlert}{signingLineError && <p className="fundingError" role="alert">{signingLineError}</p>}</div>
     {automaticChecking && <p role="status">Automatic checks are running for the original payment and report. These checks never send another payment.</p>}
     {result && record && account && <VerifiedServiceReport text={result} record={record} account={account} chainId={deployment.chainId} />}
     <section aria-labelledby="report-history-title">
