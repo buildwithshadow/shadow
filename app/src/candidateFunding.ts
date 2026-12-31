@@ -48,6 +48,7 @@ export interface CandidatePrepared {
   kind: CandidateAction; account: Address; to: Address; data: Hex; value: '0'; amount: bigint
   lineId: Hash | null; agent: Address | null; expectedEpoch: bigint | null
   observedBlock: bigint; summary: string; nextAction?: 'open' | 'repay'; lineFingerprint?: string
+  approvalReview?: { spender: Address; repaymentLineId?: Hash }
   repaymentMode?: 'maximum'
 }
 export interface CandidatePending {
@@ -234,8 +235,16 @@ async function snapshotAfterVerification(client: CandidateReadClient, sponsor: A
 function predictedLine(sponsor: Address, agent: Address, epoch: bigint): Hash {
   return keccak256(encodeAbiParameters([{ type: 'uint256' }, { type: 'address' }, { type: 'address' }, { type: 'address' }, { type: 'uint64' }], [BigInt(CANDIDATE_FUNDING.chainId), CANDIDATE_FUNDING.address, sponsor, agent, epoch]))
 }
-function approval(account: Address, value: bigint, observedBlock: bigint, nextAction: 'open' | 'repay'): CandidatePrepared {
-  return { kind: 'approve', account, to: CANDIDATE_FUNDING.usdc, data: encodeFunctionData({ abi: erc20Abi, functionName: 'approve', args: [CANDIDATE_FUNDING.address, value] }), value: '0', amount: value, lineId: null, agent: null, expectedEpoch: null, observedBlock, summary: `Step 1 of 2: approve exactly this ${currency} amount for Shadow. Step 2 ${nextAction === 'open' ? 'funds the line' : 'repays the debt'} in a separate transaction. This step moves no tokens.`, nextAction }
+function approval(account: Address, value: bigint, observedBlock: bigint, nextAction: 'open' | 'repay', repaymentLineId?: Hash): CandidatePrepared {
+  const spender = CANDIDATE_FUNDING.address
+  return {
+    kind: 'approve', account, to: CANDIDATE_FUNDING.usdc,
+    data: encodeFunctionData({ abi: erc20Abi, functionName: 'approve', args: [spender, value] }),
+    value: '0', amount: value, lineId: null, agent: null, expectedEpoch: null, observedBlock, nextAction,
+    // A line identifies the intended repayment only. ERC20 approval itself has no line argument.
+    approvalReview: { spender, repaymentLineId },
+    summary: `Allow the Shadow contract to spend up to this amount of ${currency}.`,
+  }
 }
 function fingerprint(line: CandidateLine): string {
   return [line.state, line.principalOutstanding, line.cumulativePrincipalPaid, line.dueAt, line.availableReserve, line.recoveryAvailable, line.drawDigest ?? 'legacy'].join(':')
@@ -280,7 +289,7 @@ async function prepareCandidateRepay(client: CandidateReadClient, rawAccount: st
   const balance = await tokenRead(client, 'balanceOf', [account], line.observedBlock)
   const allowance = await tokenRead(client, 'allowance', [account, CANDIDATE_FUNDING.address], line.observedBlock)
   if (BigInt(balance) < line.principalOutstanding) throw new Error(`This wallet does not have enough ${currency} to repay the debt.`)
-  if (BigInt(allowance) < line.principalOutstanding) return approval(account, line.principalOutstanding, line.observedBlock, 'repay')
+  if (BigInt(allowance) < line.principalOutstanding) return approval(account, line.principalOutstanding, line.observedBlock, 'repay', line.lineId)
   if (deployment.drawBoundRepayment && (!line.drawDigest || line.drawDigest === zeroHash)) throw new Error('The current purchase identity is unavailable. No repayment was prepared.')
   return { kind: 'repay', account, to: CANDIDATE_FUNDING.address, data: encodeFunctionData({ abi: candidateFundingAbi, functionName: deployment.drawBoundRepayment ? 'repayForDraw' : 'repay', args: deployment.drawBoundRepayment ? [line.lineId, line.drawDigest!, line.principalOutstanding] : [line.lineId, line.principalOutstanding] }), value: '0', amount: line.principalOutstanding, lineId: line.lineId, agent: line.agent, expectedEpoch: line.epoch, observedBlock: line.observedBlock, lineFingerprint: fingerprint(line), ...(maximumRepayment ? { repaymentMode: 'maximum' as const } : {}), summary: maximumRepayment ? `Repay up to the reviewed amount for purchase ${line.drawDigest}. If another repayment arrives first, only its remaining debt is collected. A different purchase cannot receive this repayment.` : deployment.drawBoundRepayment ? `Repay purchase ${line.drawDigest}. The transaction reverts if another purchase replaces it.` : 'Pay this fixed amount toward whatever debt this line has when the transaction executes. A delayed approval can pay a newer purchase. This legacy contract does not bind repayment to the purchase shown now.' }
 }

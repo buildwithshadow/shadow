@@ -91,6 +91,13 @@ function fixture(guardedMainnet = false, settled = false) {
         case 'totalDefaultedPrincipal': return 0n
         case 'currentDrawDigest': return drawDigest
         case 'getLine': return { ...state.line }
+        case 'openingsPaused': return false
+        case 'effectiveLimits': return [1_000_000n, 100_000n, 5_000n, 5_000n, 5_000n]
+        case 'totalCommittedCapital': return 0n
+        case 'minimumRepaymentWindow': return 3_600n
+        case 'maximumRepaymentWindow': return 86_400n
+        case 'activeLineId': return zeroHash
+        case 'nextLineEpoch': return 0n
         case 'spendsPaused': return false
         case 'sponsorAllowed': return true
         case 'balanceOf': return state.balance
@@ -129,6 +136,28 @@ function fixture(guardedMainnet = false, settled = false) {
   } as unknown as CandidateWalletClient
   return { kit, state, client, storage, journal, session: { publicClient: client, walletClient: wallet, account: sponsor, journal } }
 }
+
+test('approval reviews match the token and spender in calldata and identify only a verified repayment line', async () => {
+  const f = fixture(true)
+  f.state.allowance = 0n
+  f.state.line.principalOutstanding = 5_000n
+  const funding = await f.kit.prepareCandidateOpen(f.client, sponsor, {
+    ...input, lineSpendCap: '0.005', dailySpendCap: '0.005', providerPerSpendCap: '0.005', providerDailyCap: '0.005',
+  })
+  const repayment = await f.kit.prepareCandidateRepay(f.client, sponsor, lineId)
+  assert.equal(funding.approvalReview?.repaymentLineId, undefined)
+  assert.equal(repayment.approvalReview?.repaymentLineId, lineId)
+  for (const prepared of [funding, repayment]) {
+    assert.equal(prepared.kind, 'approve')
+    assert.equal(prepared.to, CANDIDATE_FUNDING.usdc)
+    assert.equal(prepared.lineId, null)
+    assert.equal(prepared.approvalReview?.spender, mainnetContract)
+    const decoded = decodeFunctionData({ abi: erc20Abi, data: prepared.data })
+    assert.equal(decoded.functionName, 'approve')
+    assert.deepEqual(decoded.args, [prepared.approvalReview?.spender, prepared.amount])
+  }
+  assert.equal(f.state.sends, 0)
+})
 
 test('default calldata names only the reviewed line and records its outstanding principal', async () => {
   const f = fixture()

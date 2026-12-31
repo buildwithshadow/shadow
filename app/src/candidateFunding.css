@@ -90,6 +90,9 @@
   .fundingLookup > button[type="button"] { order: 2; flex: 0 0 100%; }
 }
 @media (max-width: 520px) {
+  .fundingDialog[data-action="approve"] { padding: 16px; }
+  .fundingDialog[data-action="approve"] .fundingDetails { gap: 10px; margin-block: 16px; }
+  .fundingDialog[data-action="approve"] .fundingDetails code { font-size: 12px; }
   .fundingGrid { grid-template-columns: 1fr; }
   .fundingModes > button { flex: 1; }
   .fundingLookup { flex-direction: column; align-items: stretch; }

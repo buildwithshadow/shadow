@@ -1,5 +1,5 @@
 import { MemoryRouter, useLocation, useNavigate } from 'react-router-dom';
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 const h = vi.hoisted(() => ({ snapshot: vi.fn(), line: vi.fn(), receipt: vi.fn(), reconcile: vi.fn(), chain: vi.fn(), code: vi.fn(), pending: null as any, kit: null as any }));
 vi.mock('../src/candidateFunding', async original => {
@@ -39,6 +39,45 @@ beforeEach(() => {
   vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
 });
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
+
+test.each(['open', 'repay'])('the %s allowance distinguishes the USDC token from the Shadow spender', async nextAction => {
+  const repay = nextAction === 'repay';
+  const approval = {
+    kind: 'approve', account, nextAction, to: mainnet.usdc, amount: 5000n, lineId: null,
+    approvalReview: { spender: mainnet.address, repaymentLineId: repay ? lineId : undefined },
+  };
+  if (repay) {
+    h.kit.prepareCandidateRepay = vi.fn().mockResolvedValue(approval);
+    h.line.mockResolvedValue({ ...line, state: 2, stateName: 'DRAWN', principalOutstanding: 5000n, availableReserve: 95000n });
+    mount(`/mainnet?deployment=settled&line=${lineId}`);
+    fireEvent.click(await screen.findByRole('button', { name: 'Review full repayment' }));
+  } else {
+    h.kit.prepareCandidateOpen = vi.fn().mockResolvedValue(approval);
+    mount(`/mainnet?deployment=settled&step=review&agent=${account}`);
+    await screen.findByText('1 USDC available');
+    fireEvent.click(screen.getByRole('checkbox'));
+    fireEvent.click(screen.getByRole('button', { name: 'Review funding transaction' }));
+  }
+  const review = within(await screen.findByRole('alertdialog', { name: 'Approve this USDC amount' }));
+  expect(review.getByText('USDC token contract').nextElementSibling?.textContent).toBe(mainnet.usdc);
+  expect(review.getByText('Shadow spender').nextElementSibling?.textContent).toBe(mainnet.address);
+  expect(review.queryByText('Provider')).toBeNull();
+  expect(review.queryByText('Repayment line ID')?.nextElementSibling?.textContent).toBe(repay ? lineId : undefined);
+  if (repay) expect(review.getByText(/allowance applies across lines/)).toBeTruthy();
+  expect((window.ethereum!.request as any).mock.calls.every(([r]:any)=>['eth_accounts','eth_chainId'].includes(r.method))).toBe(true);
+});
+
+test('funding review keeps the provider and line details when the allowance is sufficient', async () => {
+  h.kit.prepareCandidateOpen = vi.fn().mockResolvedValue({ kind: 'open', account, to: mainnet.address, amount: 5000n, lineId });
+  mount(`/mainnet?deployment=settled&step=review&agent=${account}`);
+  await screen.findByText('1 USDC available');
+  fireEvent.click(screen.getByRole('checkbox'));
+  fireEvent.click(screen.getByRole('button', { name: 'Review funding transaction' }));
+  const review = within(await screen.findByRole('alertdialog', { name: 'Open this funding line' }));
+  expect(review.getByText('Provider').nextElementSibling?.textContent).toBe(service.provider);
+  expect(review.getByText('Line ID').nextElementSibling?.textContent).toBe(lineId);
+  expect(review.queryByText('Shadow spender')).toBeNull();
+});
 
 test('budget review is navigation only and browser Back preserves edits',async()=>{
   mount();
