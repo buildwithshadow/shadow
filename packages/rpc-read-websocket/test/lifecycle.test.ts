@@ -7,6 +7,26 @@ import { expectReason, rejection, setup } from './helpers.ts';
 
 // Lifecycle and failure-ordering tests: deadlines, drops, close, abort and late replies.
 
+test('the pacing marker fires after a successful socket write and cannot change its outcome', async () => {
+  const { transport, timers, socket } = setup({}, false);
+  const marks: number[] = [];
+  const onSent = () => { marks.push(socket().sent.length); throw Error('observer failed'); };
+  const result = transport.request({ method: 'eth_chainId' }, { onSent });
+  await tick();
+  assert.deepEqual(marks, []);
+  socket().open();
+  await tick();
+  assert.deepEqual(marks, [1]);
+  socket().reply(socket().ids()[0], '0x1');
+  assert.equal(await result, '0x1');
+  socket().send = () => { throw Error('did not send'); };
+  await expectReason(transport.request({ method: 'eth_getLogs' }, { onSent }), 'send-failed');
+  assert.deepEqual(marks, [1]);
+  assert.equal(timers.outstanding, 0);
+  assert.equal(transport.stats().slots, 0);
+  transport.close();
+});
+
 test('connection timeout: the attempt is bounded, retried before anything is sent, and cleaned up', async () => {
   const { transport, timers, f } = setup({ connectTimeoutMs: 1000, connectAttempts: 2 }, false); // sockets never open
   const outcome = rejection(transport.request({ method: 'eth_chainId' }));

@@ -127,7 +127,11 @@ export interface TransportOptions {
 }
 
 export interface RequestArgs { method: string; params?: unknown }
-export interface RequestOptions { signal?: AbortSignal }
+export interface RequestOptions {
+  signal?: AbortSignal;
+  /** Synchronous pacing marker after the socket accepts the write, excluding connection setup. */
+  onSent?: () => void;
+}
 
 export interface ReadonlyTransport {
   request(args: RequestArgs, options?: RequestOptions): Promise<unknown>;
@@ -342,7 +346,7 @@ export function createReadonlyTransport(options: TransportOptions): ReadonlyTran
     });
   };
 
-  const exchange = (socket: SocketLike, id: number, method: string, text: string, signal: AbortSignal | undefined, release: () => void): Promise<unknown> =>
+  const exchange = (socket: SocketLike, id: number, method: string, text: string, { signal, onSent }: RequestOptions, release: () => void): Promise<unknown> =>
     new Promise<unknown>((resolve, reject) => {
       if (closed) return reject(new ReadonlyTransportError('closed'));
       if (live?.socket !== socket || socket.readyState !== OPEN) return reject(new ReadonlyTransportError('connection-lost'));
@@ -358,7 +362,9 @@ export function createReadonlyTransport(options: TransportOptions): ReadonlyTran
       try { socket.send(text); } catch {
         finish(id, { error: new ReadonlyTransportError('send-failed') });
         drop(socket, 'connection-lost');
+        return;
       }
+      try { onSent?.(); } catch { /* A timing observer cannot cancel or replay a sent request. */ }
     });
 
   return {
@@ -369,7 +375,7 @@ export function createReadonlyTransport(options: TransportOptions): ReadonlyTran
       if (typeof method !== 'string' || !ALLOWED.has(method)) throw new ReadonlyTransportError('method-not-allowed');
       const params = args.params === undefined ? [] : args.params;
       if (!Array.isArray(params)) throw new ReadonlyTransportError('invalid-request');
-      const signal = requestOptions.signal;
+      const { signal, onSent } = requestOptions;
       if (signal?.aborted) throw new ReadonlyTransportError('aborted');
       if (slots >= maxPending) throw new ReadonlyTransportError('too-many-pending');
       const id = nextId++; // never reused, so a reply can only ever match the request that owns it
@@ -382,7 +388,7 @@ export function createReadonlyTransport(options: TransportOptions): ReadonlyTran
       const release = (): void => { if (held) { held = false; slots--; } }; // idempotent: abort, settle and finally may all call it
       try {
         const socket = await acquire(signal, release);
-        return await exchange(socket, id, method, text, signal, release);
+        return await exchange(socket, id, method, text, { signal, onSent }, release);
       } finally { release(); }
     },
 

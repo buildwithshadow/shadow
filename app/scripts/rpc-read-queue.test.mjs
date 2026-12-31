@@ -3,6 +3,88 @@ import test from "node:test";
 
 import { createRpcReadQueue, isTransientRpcReadError } from "./rpc-read-queue.mjs";
 
+test("opt-in send pacing excludes connection time and never overlaps reads or starts early", async t => {
+  let clock = 0, active = 0;
+  t.mock.method(performance, "now", () => clock);
+  const starts = [], waits = [];
+  const queue = createRpcReadQueue({ paceFromSend: true, spacingMs: 350, sleep: async ms => {
+    waits.push(ms);
+    clock += waits.length === 1 ? ms - 0.75 : ms; // Early wake, then a normal timer.
+  } });
+  const read = (setup, latency) => queue("eth_getLogs", async sent => {
+    assert.equal(active++, 0);
+    clock += setup;
+    sent();
+    starts.push(clock);
+    await Promise.resolve();
+    clock += latency;
+    active--;
+    return latency;
+  });
+  assert.deepEqual(await Promise.all([read(900, 72.5), read(0, 510), read(0, 20)]), [72.5, 510, 20]);
+  assert.deepEqual(waits, [278, 1]);
+  assert.deepEqual(starts, [900, 1250.75, 1760.75]);
+});
+
+test("default and unmarked reads retain the full completion cooldown", async t => {
+  let clock = 0;
+  t.mock.method(performance, "now", () => clock);
+  t.mock.method(Date, "now", () => clock);
+  for (const paceFromSend of [false, true]) {
+    const queue = createRpcReadQueue({ paceFromSend, spacingMs: 350, sleep: async ms => { clock += ms; } });
+    const before = clock;
+    await queue("eth_call", async (...args) => { assert.equal(args.length, Number(paceFromSend)); clock += 100; });
+    await queue("eth_call", async () => {});
+    assert.equal(clock - before, 450);
+  }
+});
+
+test("send pacing preserves quota retry budgets, jitter, stricter spacing and full cooldown after retries or failure", async t => {
+  let clock = 0;
+  t.mock.method(performance, "now", () => clock);
+  for (const spacingMs of [350, 5000]) {
+    for (const fail of [false, true]) {
+      const waits = [];
+      let attempts = 0;
+      const queue = createRpcReadQueue({ paceFromSend: true, spacingMs, maxAttempts: 3, random: () => 0.5,
+        sleep: async ms => { waits.push(ms); clock += ms; } });
+      const result = queue("eth_getLogs", async sent => {
+        sent();
+        clock += 110;
+        if (++attempts < 3 || fail) throw new Error("rate limit exceeded");
+        return [];
+      });
+      if (fail) await assert.rejects(result, /rate limit/);
+      else assert.deepEqual(await result, []);
+      await queue("eth_chainId", async () => {});
+      assert.equal(attempts, 3);
+      assert.deepEqual(waits, [Math.max(825, spacingMs), Math.max(1650, spacingMs), spacingMs]);
+    }
+  }
+});
+
+test("send pacing fails closed on a stalled clock without looping or dispatching", async t => {
+  t.mock.method(performance, "now", () => 0);
+  let waits = 0;
+  const queue = createRpcReadQueue({ paceFromSend: true, sleep: async () => { waits++; } });
+  await queue("eth_chainId", async sent => sent());
+  await assert.rejects(queue("eth_getLogs", async () => assert.fail("early read")), /clock did not advance/);
+  assert.equal(waits, 1);
+});
+
+test("a deterministic failure gets no response-time credit on the next read", async t => {
+  let clock = 0;
+  t.mock.method(performance, "now", () => clock);
+  const queue = createRpcReadQueue({ paceFromSend: true, spacingMs: 350, sleep: async ms => { clock += ms; } });
+  await assert.rejects(queue("eth_getLogs", async sent => {
+    sent();
+    clock += 100;
+    throw Error("block range exceeds maximum");
+  }), /range exceeds/);
+  await queue("eth_getLogs", async () => {});
+  assert.equal(clock, 450);
+});
+
 test('retired reads neither retry nor dispatch queued work, while another scope proceeds', async () => {
   const queue = createRpcReadQueue({spacingMs: 0, baseDelayMs: 0});
   const controller = new AbortController();
