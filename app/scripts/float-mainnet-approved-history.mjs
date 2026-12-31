@@ -9,7 +9,10 @@ const same = (a, b) => String(a).toLowerCase() === String(b).toLowerCase();
 const must = (ok, message) => { if (!ok) throw new Error(message); };
 
 export function approvedHistoryIdentity(manifestPath, connection) {
-  const bytes = readFileSync(manifestPath);
+  return historyIdentityFromBytes(readFileSync(manifestPath), connection);
+}
+
+export function historyIdentityFromBytes(bytes, connection) {
   const manifest = JSON.parse(bytes);
   must(manifest.ok === true, 'Approved history requires a verified deployment manifest.');
   const identity = { chainId: String(manifest.chainId), address: manifest.contract?.address,
