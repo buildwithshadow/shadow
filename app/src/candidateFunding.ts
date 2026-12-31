@@ -243,7 +243,7 @@ function approval(account: Address, value: bigint, observedBlock: bigint, nextAc
     value: '0', amount: value, lineId: null, agent: null, expectedEpoch: null, observedBlock, nextAction,
     // A line identifies the intended repayment only. ERC20 approval itself has no line argument.
     approvalReview: { spender, repaymentLineId },
-    summary: `Allow the Shadow contract to spend up to this amount of ${currency}.`,
+    summary: `Step 1 of 2 sets the allowance. No ${currency} goes to Shadow yet.`,
   }
 }
 function fingerprint(line: CandidateLine): string {

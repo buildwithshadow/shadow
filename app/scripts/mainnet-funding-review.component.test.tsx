@@ -63,6 +63,7 @@ test.each(['open', 'repay'])('the %s allowance distinguishes the USDC token from
   expect(review.getByText('Shadow spender').nextElementSibling?.textContent).toBe(mainnet.address);
   expect(review.queryByText('Provider')).toBeNull();
   expect(review.queryByText('Repayment line ID')?.nextElementSibling?.textContent).toBe(repay ? lineId : undefined);
+  expect(review.getByText(repay ? /Step 2 repays this line/ : /Step 2 deposits the reserve/)).toBeTruthy();
   if (repay) expect(review.getByText(/allowance applies across lines/)).toBeTruthy();
   expect((window.ethereum!.request as any).mock.calls.every(([r]:any)=>['eth_accounts','eth_chainId'].includes(r.method))).toBe(true);
 });

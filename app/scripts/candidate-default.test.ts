@@ -149,6 +149,7 @@ test('approval reviews match the token and spender in calldata and identify only
   assert.equal(repayment.approvalReview?.repaymentLineId, lineId)
   for (const prepared of [funding, repayment]) {
     assert.equal(prepared.kind, 'approve')
+    assert.match(prepared.summary, /Step 1 of 2.*No USDC goes to Shadow yet/)
     assert.equal(prepared.to, CANDIDATE_FUNDING.usdc)
     assert.equal(prepared.lineId, null)
     assert.equal(prepared.approvalReview?.spender, mainnetContract)
