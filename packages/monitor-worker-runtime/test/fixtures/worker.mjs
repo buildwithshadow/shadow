@@ -36,7 +36,12 @@ export class TestMonitorDO extends MonitorDO {
  async inspect(){await this.ctx.storage.sync();return {collections:this.readMeta('collections',0),sent:this.readMeta('sent',[]),schedule:this.readMeta('schedule'),alarm:await this.ctx.storage.getAlarm(),notification:this.readMeta('notification'),keys:this.ctx.storage.sql.exec('SELECT name FROM monitor_state ORDER BY name').toArray().map(row=>row.name)};}
 }
 export class TestPublicMonitorDO extends TestMonitorDO {
- constructor(ctx,env){super(ctx,env);const vars=approved(keccak256('0x1234')),context=pinnedContext(vars,this.backend);
+ constructor(ctx,env){
+  // Mirror the external subclass that combines runtime bindings and approved
+  // inputs. Each test namespace must send completion to its own object ID.
+  const vars=approved(keccak256('0x1234'));
+  super(ctx,{...env,MONITOR:env.PUBLIC_MONITOR,...vars});
+  const context=pinnedContext(this.env,this.backend);
   this.hooks={...this.hooks,context:()=>context,now:Date.now,collect:async()=>{
    const snapshot=fixture().snapshot;snapshot.identity.runtimeCodeHash=keccak256('0x1234');snapshot.observedAt.timestamp=String(Math.floor(Date.now()/1000));
    snapshot.contract.operators=[];snapshot.contract.openingsPaused=false;snapshot.contract.totalSponsorObligations='0';snapshot.contract.totalCommittedCapital='0';snapshot.contract.effectiveLimits=context.baseline.effectiveLimits;
@@ -47,7 +52,7 @@ export class TestPublicMonitorDO extends TestMonitorDO {
 }
 // Production delivery path: the DEFAULT send hook of MonitorDO (private service binding to the separate AlertSink), not a stub.
 export class RealSinkMonitorDO extends TestPublicMonitorDO {
- constructor(ctx,env){super(ctx,env);this.hooks={...this.hooks,send:async message=>{if(!env.ALERT_SINK)throw Error('alert sink unavailable');await env.ALERT_SINK.sendMonitorMessage(message);}};}
+ constructor(ctx,env){super(ctx,{...env,PUBLIC_MONITOR:env.SINK_MONITOR});this.hooks={...this.hooks,send:async message=>{if(!env.ALERT_SINK)throw Error('alert sink unavailable');await env.ALERT_SINK.sendMonitorMessage(message);}};}
 }
 export {AlertSink} from '../../src/alert-sink.mjs';
 export {MonitorDO};

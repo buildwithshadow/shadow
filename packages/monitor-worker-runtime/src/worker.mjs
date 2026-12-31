@@ -1,10 +1,11 @@
 import {DurableObject,WorkerEntrypoint} from 'cloudflare:workers';
 import {createHash,randomUUID} from 'node:crypto';
 import {createMonitorSqlState} from './sql-state.mjs';
+import {prepareCompletion,acceptCompletion} from './scan-completion.mjs';
 import {pinnedContext} from './pinned-context.mjs';
 import {collectorOptions} from './collector-options.mjs';
 import {notificationImport} from './notification-import.mjs';
-import {runMonitorOnce,heartbeatStatus,acknowledgeHold} from '../../../app/scripts/float-mainnet-monitor-runner.mjs';
+import {heartbeatStatus,acknowledgeHold} from '../../../app/scripts/float-mainnet-monitor-runner.mjs';
 import {monitorSnapshot} from '../../../app/scripts/float-mainnet-monitor.mjs';
 import {canonicalJson} from '../../../app/scripts/float-mainnet-monitor-policy.mjs';
 import {notifyMainnet} from '../../../app/scripts/float-mainnet-monitor-alerts.mjs';
@@ -29,9 +30,12 @@ export class MonitorDO extends DurableObject {
   this.backend=createMonitorSqlState(ctx.storage.sql);
   ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS monitor_meta (name TEXT PRIMARY KEY, bytes TEXT NOT NULL)');
   this.inFlight=false;
+  this.finishing=false;
+  this.namespace=env.MONITOR;
   this.notificationInFlight=false;
-  this.hooks={now:Date.now,context:()=>pinnedContext(env,this.backend),collect:context=>this.collect(context),send:async message=>{if(!env.ALERT_SINK)throw Error('alert sink unavailable');await env.ALERT_SINK.sendMonitorMessage(message);}};
+  this.hooks={now:Date.now,context:()=>pinnedContext(env,this.backend),collect:(context,usage)=>this.collect(context,usage),send:async message=>{if(!env.ALERT_SINK)throw Error('alert sink unavailable');await env.ALERT_SINK.sendMonitorMessage(message);}};
  }
+ busy=()=>this.inFlight||this.finishing;
  readMeta=(name,fallback=null)=>{const rows=this.ctx.storage.sql.exec('SELECT bytes FROM monitor_meta WHERE name=?',name).toArray();return rows.length?JSON.parse(rows[0].bytes):fallback;}
  writeMeta=(name,value)=>{this.ctx.storage.sql.exec('INSERT INTO monitor_meta(name,bytes) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET bytes=excluded.bytes',name,JSON.stringify(value));}
  context=()=>{const context=this.hooks.context();if(this.readMeta('binding')!==binding(context))throw Error('monitor binding not initialized');return context;}
@@ -49,12 +53,12 @@ export class MonitorDO extends DurableObject {
  }
  async arm(){
   const context=this.context();let schedule=this.readMeta('schedule');
-  if(!schedule?.enabled){schedule={enabled:true,nextDue:this.hooks.now()+context.baseline.policy.intervalMs,attempts:schedule?.attempts??0};this.writeMeta('schedule',schedule);}
+  if(!schedule?.enabled){schedule={enabled:true,epoch:randomUUID(),nextDue:this.hooks.now()+context.baseline.policy.intervalMs,attempts:schedule?.attempts??0};this.writeMeta('schedule',schedule);}
   await this.ctx.storage.setAlarm(schedule.nextDue);await this.ctx.storage.sync();return schedule;
  }
  async stop(){const schedule=this.readMeta('schedule');if(schedule)this.writeMeta('schedule',{...schedule,enabled:false});await this.ctx.storage.deleteAlarm();await this.ctx.storage.sync();}
  async status(){await this.ctx.storage.sync();try{const context=this.context();if(!this.readMeta('schedule')?.enabled)return {...HOLD,reason:'checks-disabled'};return heartbeatStatus(context,this.hooks.now());}catch{return HOLD;}}
- collect=async(context)=>{
+ collect=async(context,usage)=>{
   if(typeof this.env.RPC_WSS_URL!=='string')throw Error('read endpoint unavailable');
   const started=performance.now(),diagnostics={requestedReads:0,logReads:0};
   const controller=new AbortController();const transport=createReadonlyTransport({connect:websocketConnector(this.env.RPC_WSS_URL),connectAttempts:1,requestTimeoutMs:20000,connectTimeoutMs:5000});
@@ -62,7 +66,7 @@ export class MonitorDO extends DurableObject {
   try{
    const snapshot=await monitorSnapshot(collectorOptions(context),{readProvider:{request:args=>{diagnostics.requestedReads++;if(args.method==='eth_getLogs')diagnostics.logReads++;return transport.request(args,{signal:controller.signal});}}});
    return JSON.parse(JSON.stringify(snapshot,(_key,value)=>typeof value==='bigint'?value.toString():value));
-  }finally{clearTimeout(timer);transport.close();this.writeMeta('lastCollectionUsage',{...diagnostics,elapsedMs:Math.ceil(performance.now()-started),transport:transport.stats()});}
+  }finally{clearTimeout(timer);transport.close();usage({...diagnostics,elapsedMs:Math.ceil(performance.now()-started),transport:transport.stats()});}
  }
  notify=async(context)=>{
   if(this.notificationInFlight)return {sent:false,reason:'delivery-in-progress'};
@@ -100,8 +104,8 @@ export class MonitorDO extends DurableObject {
   const current=this.readMeta('schedule');
   if(!current?.enabled)return {skipped:'disabled'};
   const hasLock=this.backend.has('runner.lock');
-  const restoredAlarm=alarm===null && !this.inFlight && !hasLock &&
-   current.nextDue===schedule.nextDue && current.attempts===schedule.attempts;
+  const restoredAlarm=alarm===null && !this.busy() && !hasLock &&
+   current.epoch===schedule.epoch && current.nextDue===schedule.nextDue && current.attempts===schedule.attempts;
   if(restoredAlarm)await this.ctx.storage.setAlarm(Math.max(current.nextDue,this.hooks.now()+1000));
   if(!this.readMeta('schedule')?.enabled)return {skipped:'disabled'};
   // The independent trigger catches stale heartbeats and expired locks even
@@ -110,23 +114,67 @@ export class MonitorDO extends DurableObject {
   return {restoredAlarm,notification:await this.notify(context)};
  }
  step=async()=>{
-  if(this.inFlight)return {skipped:'overlap'};this.inFlight=true;
+  if(this.busy())return {skipped:'overlap'};this.inFlight=true;
   try{
    const context=this.context(),schedule=this.readMeta('schedule');if(!schedule?.enabled)return {skipped:'disabled'};
    const now=this.hooks.now();if(now<schedule.nextDue){await this.ctx.storage.setAlarm(schedule.nextDue);return {skipped:'not-due'};}
+   if(this.backend.has('runner.lock')){
+    // The original owner may still be running on an instance that lost storage.
+    // Preserve its slot. An abandoned lock still requires operator recovery.
+    await this.ctx.storage.setAlarm(now+context.baseline.policy.intervalMs);
+    if(this.readMeta('schedule')?.enabled)await this.notify(context).catch(()=>{});
+    return {skipped:'locked'};
+   }
    const next={...schedule,nextDue:now+context.baseline.policy.intervalMs,attempts:schedule.attempts+1};
    this.writeMeta('schedule',next);await this.ctx.storage.setAlarm(next.nextDue);await this.ctx.storage.sync();
-   let result;try{result=await runMonitorOnce(context,{now:this.hooks.now,collect:()=>this.hooks.collect(context),afterCheckingPublished:()=>this.ctx.storage.sync(),afterSnapshotPublished:()=>this.ctx.storage.sync(),afterHoldLatched:()=>this.ctx.storage.sync()});}catch{result=HOLD;}
+   const current=this.readMeta('schedule');
+   if(!current?.enabled||current.epoch!==next.epoch)return {skipped:'disabled'};
+   const packet=await prepareCompletion(context,next,this.ctx.storage,owner=>this.writeMeta('scanOwner',owner),this.hooks);
+   // Even diagnostics must go through the current instance after network I/O.
+   return await this.submitCompletion(packet);
+  }finally{this.inFlight=false;}
+ }
+ submitCompletion=async packet=>{
+  const send=async()=>{
+   const receipt=await this.namespace.get(this.ctx.id).completeScan(packet);
+   // Close the self-RPC session before returning to the alarm or hibernating.
+   try{return structuredClone(receipt);}finally{receipt[Symbol.dispose]?.();}
+  };
+  try{return await send();}catch(error){
+   if(error?.retryable!==true||error.overloaded)throw error;
+   await new Promise(resolve=>setTimeout(resolve,100));
+   return send(); // Fresh stub, identical sealed bytes, never recollect.
+  }
+ }
+ // Internal DO RPC only. Neither the read nor the administrative entrypoint
+ // exposes this method. Only the original run can submit its terminal result.
+ async completeScan(packet){
+  const context=this.context(),schedule=this.readMeta('schedule');
+  const completion=this.ctx.storage.transactionSync(()=>{
+   const accepted=acceptCompletion(context,schedule,this.readMeta('scanOwner'),packet,this.hooks.now());
+   if(!accepted)return null;
+   if(accepted.usage)this.writeMeta('lastCollectionUsage',accepted.usage);
+   this.writeMeta('scanOwner',null);
+   return accepted;
+  });
+  if(!completion)return {skipped:'superseded'};
+  const {result}=completion;
+  this.finishing=true;
+  try{
+   if(schedule.enabled){
+    const due=Math.max(schedule.nextDue,this.hooks.now()+1000);
+    this.writeMeta('schedule',{...schedule,nextDue:due});await this.ctx.storage.setAlarm(due);
+   }
    await this.ctx.storage.sync();
+   const current=this.readMeta('schedule');
+   if(!current?.enabled||current.epoch!==schedule.epoch)return {result,notification:{sent:false,reason:'checks-disabled'}};
    let notification;try{notification=await this.notify(context);}catch{notification={sent:false,reason:'delivery-failed'};}
-   if(this.readMeta('schedule')?.enabled){const due=Math.max(next.nextDue,this.hooks.now()+1000);this.writeMeta('schedule',{...next,nextDue:due});await this.ctx.storage.setAlarm(due);}else await this.ctx.storage.deleteAlarm();
-   await this.ctx.storage.sync();
    if(result.ok===true&&result.hold===false&&result.status==='healthy'){
     // The next alarm is durable. Never wait on the alert sink in this generation.
     this.ctx.waitUntil(this.capacityAdvisory(context,result).catch(()=>{}));
    }
    return {result,notification};
-  }finally{this.inFlight=false;}
+  }finally{this.finishing=false;}
  }
  async admissionState(){
   await this.ctx.storage.sync();
@@ -140,7 +188,7 @@ export class MonitorDO extends DurableObject {
   }catch{return {status:HOLD,records:[]};}
  }
  async recoverInterrupted(expectedLockHash){
-  if(this.inFlight||this.readMeta('schedule')?.enabled)throw Error('stop and drain before interrupted recovery');
+  if(this.busy()||this.readMeta('schedule')?.enabled)throw Error('stop and drain before interrupted recovery');
   const context=this.context(),bytes=this.backend.read('runner.lock');
   if(!/^[0-9a-f]{64}$/.test(expectedLockHash??'')||hash(bytes)!==expectedLockHash)throw Error('interrupted lock fingerprint mismatch');
   const lock=JSON.parse(bytes),started=Date.parse(lock.startedAt),now=this.hooks.now();
@@ -153,14 +201,22 @@ export class MonitorDO extends DurableObject {
   this.ctx.storage.transactionSync(()=>{
    this.backend.write('hold.json',canonicalJson(incident));
    this.writeMeta(`interrupted:${expectedLockHash}`,{bytes,recoveredAt:new Date(now).toISOString(),incidentId:incident.incidentId});
+   this.writeMeta('scanOwner',null);
    this.backend.release('runner.lock',lock.token);
   });
   await this.ctx.storage.sync();return {recovered:true,incidentId:incident.incidentId,hold:true};
  }
  async usage(){return this.readMeta('lastCollectionUsage');}
- async exportState(){if(this.inFlight||this.readMeta('schedule')?.enabled)throw Error('stop and drain the monitor before export');const view=await this.admissionState();if(this.inFlight||this.readMeta('schedule')?.enabled)throw Error('stop and drain the monitor before export');const notification=this.readMeta('notification');const bytes=notification===null?null:canonicalJson(notification);return {...view,notification:bytes===null?null:{bytes,sha256:hash(bytes)}};}
+ async exportState(){
+  const busy=()=>this.busy()||this.readMeta('schedule')?.enabled||this.readMeta('scanOwner')?.deadline>=this.hooks.now();
+  if(busy())throw Error('stop and drain the monitor before export');
+  const view=await this.admissionState();
+  if(busy())throw Error('stop and drain the monitor before export');
+  const notification=this.readMeta('notification');const bytes=notification===null?null:canonicalJson(notification);
+  return {...view,notification:bytes===null?null:{bytes,sha256:hash(bytes)}};
+ }
  async alarm(){await this.step();}
- async acknowledge(incidentId){if(this.inFlight)throw Error('monitor generation is active');const context=this.context();const result=acknowledgeHold(context,incidentId,this.hooks.now());await this.ctx.storage.sync();let notification;try{notification=await this.notify(context);}catch{notification={sent:false,reason:'delivery-failed'};}return {result,notification};}
+ async acknowledge(incidentId){if(this.busy())throw Error('monitor generation is active');const context=this.context();const result=acknowledgeHold(context,incidentId,this.hooks.now());await this.ctx.storage.sync();let notification;try{notification=await this.notify(context);}catch{notification={sent:false,reason:'delivery-failed'};}return {result,notification};}
 }
 const selected=env=>{
  if(!/^[0-9a-f]{64}$/.test(env.MANIFEST_APPROVED_SHA256??'')||!/^[0-9a-f]{64}$/.test(env.BASELINE_APPROVED_SHA256??''))throw Error('monitor identity is not configured');
