@@ -390,3 +390,43 @@ test('workspace owns line selection while purchase review waits for a selected l
   fireEvent.click(review);
   expect(f.engine.prepare).not.toHaveBeenCalled();
 });
+
+test('a pending provider check cannot continue after leaving and returning to the purchase', async () => {
+  const f = fixture(0n);
+  f.replaceSaved({ ...f.engine.load(), stage: 'prepared' });
+  let finish!: () => void;
+  f.engine.submit.mockImplementation(() => new Promise<void>(resolve => { finish = resolve; }));
+  const profile = { ...deployment, chainId: 5042, drawBoundRepayment: true, accountingModel: 'settled-v1' };
+  render(<Host client={f.client} profile={profile} />);
+  const review = await screen.findByRole('button', { name: 'Review saved purchase' });
+  await waitFor(() => expect(review.hasAttribute('disabled')).toBe(false));
+  fireEvent.click(review);
+  fireEvent.click(await screen.findByRole('button', { name: 'Sign & submit in wallet' }));
+  await waitFor(() => expect(f.engine.submit).toHaveBeenCalledTimes(1));
+  const [digest, options] = f.engine.submit.mock.calls[0];
+  expect(digest).toBe(f.digest);
+  expect(options.isCurrent()).toBe(true);
+  fireEvent.click(screen.getByText('Leave funding'));
+  fireEvent.click(screen.getByText('Return to purchase'));
+  expect(options.isCurrent()).toBe(false);
+  await act(async () => { finish(); });
+  expect(f.engine.submit).toHaveBeenCalledTimes(1);
+  expect(f.engine.prepare).not.toHaveBeenCalled();
+});
+
+test('provider timeout returns keyboard focus to the error beside the original purchase action', async () => {
+  const f = fixture(0n);
+  f.replaceSaved({ ...f.engine.load(), stage: 'prepared' });
+  f.engine.submit.mockRejectedValueOnce(new Error('The provider is still temporarily unavailable.'));
+  render(<Host client={f.client} />);
+  const review = await screen.findByRole('button', { name: 'Review saved purchase' });
+  await waitFor(() => expect(review.hasAttribute('disabled')).toBe(false));
+  fireEvent.click(review);
+  fireEvent.click(await screen.findByRole('button', { name: 'Sign & submit in wallet' }));
+  const alert = await screen.findByRole('alert');
+  expect(document.activeElement).toBe(alert);
+  expect(alert.nextElementSibling?.contains(review)).toBe(true);
+  await waitFor(() => expect(review.hasAttribute('disabled')).toBe(false));
+  expect(f.engine.submit).toHaveBeenCalledTimes(1);
+  expect(f.engine.prepare).not.toHaveBeenCalled();
+});

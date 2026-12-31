@@ -160,6 +160,7 @@ function createPurchase({
       storage.getItem(key) === value,
       "Recovery record could not be persisted.",
     );
+    return value;
   }
   function load() {
     const raw = storage.getItem(key);
@@ -282,7 +283,7 @@ function createPurchase({
     const started = monotonicNow();
     let waited = 0;
     const remaining = () => Math.max(0, budgetMs - Math.max(waited, monotonicNow() - started));
-    const unavailable = "The provider is still temporarily unavailable. This attempt requested no payment transaction. Keep the saved purchase and review it again when the provider is ready.";
+    const unavailable = "The provider is still temporarily unavailable. No payment transaction was requested. Choose “Review saved purchase” to try again.";
     for (let attempt = 0; ; attempt++) {
       if (beforeAcceptance) {
         assert(remaining() > 0, unavailable);
@@ -310,7 +311,7 @@ function createPurchase({
         const delay = Math.max(1000, retryAfter && /^\d+$/.test(retryAfter)
           ? Number(retryAfter) * 1000 : Number.isFinite(retryDate) ? retryDate - Date.now() : 10000);
         assert(attempt < 18 && delay <= remaining(), unavailable);
-        progress("Waiting for provider checks. This can take up to three minutes. No payment transaction has been requested. Continuing the same purchase…");
+        progress("Waiting for provider checks. Shadow will retry the same signed request for up to three minutes. No payment transaction has been requested.");
         await wait(delay);
         waited += delay;
         continue;
@@ -443,13 +444,20 @@ function createPurchase({
     save(record);
     return record;
   }
-  async function submit(expectedDigest) {
+  async function submit(expectedDigest, { isCurrent = () => true } = {}) {
     assert(!locks.has(key), "A wallet request is already running.");
     locks.add(key);
     try {
       await connected();
-      let record = load();
-      assert(record, "Prepare a purchase first.");
+      let saved = storage.getItem(key);
+      assert(saved, "Prepare a purchase first.");
+      const record = parseRecord(saved);
+      // A digest alone cannot distinguish a reviewed purchase from the same
+      // purchase with an uncertain payment. Never replace a newer journal.
+      function checkReview() {
+        assert(storage.getItem(key) === saved, "The saved purchase changed. Check the original payment before continuing.");
+        assert(isCurrent(), "The purchase review ended. No payment transaction was requested. Review the saved purchase to continue.");
+      }
       if (expectedDigest !== undefined) {
         assert(typeof expectedDigest === 'string' && /^0x[0-9a-fA-F]{64}$/.test(expectedDigest), 'Reviewed purchase identity is invalid.');
         assert(same(record.intent.digest, expectedDigest), 'The saved purchase changed after review. Review the current purchase before signing.');
@@ -477,7 +485,7 @@ function createPurchase({
       assert(same(submissionLine.agent, account) && same(submissionLine.sponsor, intent.typedData.message.sponsor)
         && BigInt(submissionLine.epoch) === BigInt(intent.typedData.message.lineEpoch), 'Funding line identity changed. Review the current purchase before signing.');
       assert(submissionBlock.timestamp < BigInt(intent.typedData.message.signatureExpiry), 'The saved purchase authorization expired. Resolve it before preparing another.');
-      assert(same(load()?.intent.digest, intent.digest), 'The saved purchase changed during verification. Review the current purchase before signing.');
+      checkReview();
       if (record.stage === "prepared") {
         const signature = await wallet.request({
           method: "eth_signTypedData_v4",
@@ -497,12 +505,14 @@ function createPurchase({
           intent,
           requestId: record.requestId,
         }, async () => {
+          checkReview();
           await connected();
           assert(Number(await read("receiptStatus", [intent.digest])) === 0,
             "This purchase already has a recorded outcome. Check payment and recover the original result before continuing.");
           const latest = await client.getBlock();
           assert(latest.timestamp < BigInt(intent.typedData.message.signatureExpiry),
             "The saved purchase authorization expired before provider acceptance. Resolve the expired purchase before preparing another.");
+          checkReview();
         });
         progress("Provider ready. Checking the purchase before requesting its wallet transaction…");
         const a = await signedReceipt(
@@ -520,9 +530,10 @@ function createPurchase({
             BigInt(a.acceptedAt) <= block.timestamp,
           "Provider accepted a different request.",
         );
+        checkReview();
         record.acceptance = acceptance;
         record.stage = "accepted";
-        save(record);
+        saved = save(record);
       }
       await connected();
       const simulation = await client.simulateContract({
@@ -537,6 +548,7 @@ function createPurchase({
         "The funding policy refused this purchase. No transaction was requested.",
       );
       // Persist BEFORE requesting a transaction. A lost wallet response is never auto-retried.
+      checkReview();
       record.stage = "submitted";
       save(record);
       try {
@@ -711,7 +723,7 @@ function createPurchase({
   }
   return {
     prepare: (...args) => withLock(key, () => prepare(...args), 'prepare'),
-    submit: expectedDigest => withLock(key, () => submit(expectedDigest), 'submit'),
+    submit: (expectedDigest, options) => withLock(key, () => submit(expectedDigest, options), 'submit'),
     recover: () => withLock(key, recover, 'recover'),
     archive: () => withLock(key, archive, 'archive'),
     load,

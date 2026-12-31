@@ -493,3 +493,64 @@ test("late provider success beyond the readiness deadline cannot request a payme
  const flow=h.create();await flow.prepare(lineId,'readiness-late-success');await assert.rejects(flow.submit(),/still temporarily unavailable/);
  assert.equal(h.acceptanceRequests.length,1);assert.deepEqual(h.counts(),{signs:1,sends:0});assert.equal(flow.load().stage,'prepared');
 });
+
+for (const phase of ['retry delay', 'provider response', 'simulation']) {
+  test(`a new payment record during the ${phase} blocks the old attempt and stays intact`, async () => {
+    let h, changedRecord;
+    function markSubmitted() {
+      const [key, raw] = [...h.data][0];
+      changedRecord = JSON.stringify({ ...JSON.parse(raw), stage: 'submitted', txHash: null });
+      h.data.set(key, changedRecord);
+    }
+    h = setup({
+      mainnet: true,
+      acceptanceResponses: [new Response('', { status: 503 })],
+      wait: async () => { if (phase === 'retry delay') markSubmitted(); },
+      onAcceptanceRequest: () => {
+        if (phase === 'provider response' && h.acceptanceRequests.length === 2) markSubmitted();
+      },
+    });
+    if (phase === 'simulation') h.client.simulateContract = async () => {
+      markSubmitted();
+      return { result: [true, 0] };
+    };
+    const flow = h.create();
+    const prepared = await flow.prepare(lineId, 'check-saved-stage');
+    await assert.rejects(flow.submit(prepared.intent.digest), /saved purchase changed/);
+    assert.deepEqual(h.counts(), { signs: 1, sends: 0 });
+    assert.equal(h.acceptanceRequests.length, phase === 'retry delay' ? 1 : 2);
+    assert.equal([...h.data.values()][0], changedRecord);
+    await assert.rejects(flow.submit(prepared.intent.digest), /reconciliation/);
+  });
+}
+
+test('leaving review during a provider hold stops the retry without requesting payment', async () => {
+  let current = true;
+  const h = setup({
+    mainnet: true,
+    acceptanceResponses: [new Response('', { status: 503 })],
+    wait: async () => { current = false; },
+  });
+  const flow = h.create();
+  const { intent } = await flow.prepare(lineId, 'leave-review');
+  await assert.rejects(flow.submit(intent.digest, { isCurrent: () => current }), /review ended/);
+  assert.equal(h.acceptanceRequests.length, 1);
+  assert.deepEqual(h.counts(), { signs: 1, sends: 0 });
+  assert.equal(flow.load().stage, 'prepared');
+  assert.equal(flow.load().intent.digest, intent.digest);
+});
+
+test('leaving review after the wallet request preserves the original transaction for recovery', async () => {
+  let current = true;
+  const h = setup({ mainnet: true });
+  const send = h.wallet.sendTransaction;
+  h.wallet.sendTransaction = async () => { current = false; return send(); };
+  const flow = h.create();
+  const { intent } = await flow.prepare(lineId, 'leave-after-wallet-request');
+  await flow.submit(intent.digest, { isCurrent: () => current });
+  assert.equal(current, false);
+  assert.equal(flow.load().stage, 'submitted');
+  assert.equal(flow.load().txHash, `0x${'77'.repeat(32)}`);
+  await assert.rejects(flow.submit(intent.digest), /reconciliation/);
+  assert.deepEqual(h.counts(), { signs: 1, sends: 1 });
+});
