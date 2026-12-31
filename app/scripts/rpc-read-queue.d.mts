@@ -11,6 +11,7 @@ export type RpcReadQueueOptions = {
   baseDelayMs?: number;
   maxDelayMs?: number;
   spacingMs?: number;
+  paceFromSend?: boolean;
   sleep?: (delayMs: number) => Promise<unknown>;
   random?: () => number;
   onRetry?: (event: RpcReadRetryEvent) => void;
@@ -18,6 +19,6 @@ export type RpcReadQueueOptions = {
 
 export declare function createRpcReadQueue(
   options?: RpcReadQueueOptions,
-): <T>(label: string, operation: () => Promise<T>) => Promise<T>;
+): <T>(label: string, operation: (onSent?: () => void) => Promise<T>, options?: { signal?: AbortSignal }) => Promise<T>;
 
 export declare function isTransientRpcReadError(error: unknown): boolean;

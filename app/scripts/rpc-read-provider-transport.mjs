@@ -7,7 +7,8 @@ const METHODS = new Set(['eth_chainId', 'eth_getCode', 'eth_call', 'eth_getBlock
 // The caller owns its lifecycle. No HTTP fallback or broadcast path is added.
 export function createReadProviderTransport(provider, { spacingMs = 350, queueOptions = {} } = {}) {
   if (!provider || typeof provider.request !== 'function') throw new TypeError('Read provider needs request');
-  const queue = createRpcReadQueue({ spacingMs, ...queueOptions });
+  const paceFromSend = provider.paceFromSend === true;
+  const queue = createRpcReadQueue({ spacingMs, ...queueOptions, paceFromSend });
   const scoped = signal => () => {
     const built = createTransport({
       key: 'observer-read-provider', name: 'Serialized observer reads', type: 'custom', retryCount: 0,
@@ -18,8 +19,8 @@ export function createReadProviderTransport(provider, { spacingMs = 350, queueOp
         let request;
         try { request = structuredClone({ method, params: input.params ?? [] }); }
         catch { throw new BaseError('Observer read transport request cannot be copied'); }
-        return queue(method, async () => {
-          try { return await provider.request(request); }
+        return queue(method, async onSent => {
+          try { return await (paceFromSend ? provider.request(request, { onSent }) : provider.request(request)); }
           catch (error) {
             // Fixed classification text preserves the existing bounded read
             // queue policy without copying upstream messages or raw causes.
@@ -36,7 +37,7 @@ export function createReadProviderTransport(provider, { spacingMs = 350, queueOp
     });
     return { ...built, request: (args, options) => built.request(args, { ...options, retryCount: 0 }) };
   };
-  const transport = scoped(undefined);
+  const transport = scoped(paceFromSend ? provider.signal : undefined);
   transport.withSignal = signal => scoped(signal);
   return transport;
 }

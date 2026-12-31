@@ -13,3 +13,17 @@ export function collectorOptions(context) {
  }
  return options;
 }
+
+// Only this collector opts in to spacing successful serial reads from the
+// socket write. The run deadline also cancels queue waits and retry backoff.
+export function monitorReadProvider(transport, signal, diagnostics) {
+ return {
+  paceFromSend: true,
+  signal,
+  request(args, {onSent} = {}) {
+   diagnostics.requestedReads++;
+   if(args.method==='eth_getLogs')diagnostics.logReads++;
+   return transport.request(args,{signal,onSent});
+  },
+ };
+}
