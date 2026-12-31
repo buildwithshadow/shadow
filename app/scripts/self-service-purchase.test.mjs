@@ -563,3 +563,29 @@ test('leaving review after the wallet request preserves the original transaction
   await assert.rejects(flow.submit(intent.digest), /reconciliation/);
   assert.deepEqual(h.counts(), { signs: 1, sends: 1 });
 });
+
+for (const [outcome, stage] of [['hash', 'delivered'], ['rejection', 'delivered'], ['hash', 'submitted']]) {
+  test(`a late wallet ${outcome} preserves a newer ${stage} purchase record`, async () => {
+    const h = setup({ mainnet: true });
+    const send = h.wallet.sendTransaction;
+    let updated;
+    h.wallet.sendTransaction = async request => {
+      const hash = await send(request);
+      const [key, raw] = [...h.data][0];
+      const pending = JSON.parse(raw);
+      assert.equal(pending.stage, 'submitted');
+      assert.equal(pending.txHash, null);
+      updated = JSON.stringify({ ...pending, stage, txHash: `0x${'99'.repeat(32)}`,
+        ...(stage === 'delivered' ? { result: { result: 'cmVwb3J0' } } : {}) });
+      h.data.set(key, updated);
+      if (outcome === 'rejection') throw Object.assign(new Error('User rejected'), { code: 4001 });
+      return hash;
+    };
+    const flow = h.create();
+    const { intent } = await flow.prepare(lineId, 'late-wallet-response');
+    await assert.rejects(flow.submit(intent.digest), /saved purchase changed/);
+    assert.equal([...h.data.values()][0], updated);
+    await assert.rejects(flow.submit(intent.digest), /reconciliation/);
+    assert.deepEqual(h.counts(), { signs: 1, sends: 1 });
+  });
+}

@@ -454,8 +454,11 @@ function createPurchase({
       const record = parseRecord(saved);
       // A digest alone cannot distinguish a reviewed purchase from the same
       // purchase with an uncertain payment. Never replace a newer journal.
-      function checkReview() {
+      function checkSaved() {
         assert(storage.getItem(key) === saved, "The saved purchase changed. Check the original payment before continuing.");
+      }
+      function checkReview() {
+        checkSaved();
         assert(isCurrent(), "The purchase review ended. No payment transaction was requested. Review the saved purchase to continue.");
       }
       if (expectedDigest !== undefined) {
@@ -551,7 +554,7 @@ function createPurchase({
       // Persist BEFORE requesting a transaction. A lost wallet response is never auto-retried.
       checkReview();
       record.stage = "submitted";
-      save(record);
+      saved = save(record);
       try {
         progress("Confirm the separate purchase transaction in your wallet…");
         record.txHash = await wallet.sendTransaction({
@@ -565,14 +568,18 @@ function createPurchase({
           }),
           value: 0n,
         });
-        save(record);
       } catch (error) {
         if (walletRejected(error)) {
+          checkSaved();
           record.stage = "accepted";
           save(record);
         }
         throw error;
       }
+      // The dialog can close while the wallet is open. Save the original hash
+      // after navigation, but never replace a newer payment or delivery.
+      checkSaved();
+      save(record);
       return record;
     } finally {
       locks.delete(key);
