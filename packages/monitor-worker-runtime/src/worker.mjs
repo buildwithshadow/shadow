@@ -2,7 +2,7 @@ import {DurableObject,WorkerEntrypoint} from 'cloudflare:workers';
 import {createHash,randomUUID} from 'node:crypto';
 import {createMonitorSqlState} from './sql-state.mjs';
 import {pinnedContext} from './pinned-context.mjs';
-import {collectorOptions} from './collector-options.mjs';
+import {collectorOptions,monitorReadProvider} from './collector-options.mjs';
 import {notificationImport} from './notification-import.mjs';
 import {runMonitorOnce,heartbeatStatus,acknowledgeHold} from '../../../app/scripts/float-mainnet-monitor-runner.mjs';
 import {monitorSnapshot} from '../../../app/scripts/float-mainnet-monitor.mjs';
@@ -60,7 +60,7 @@ export class MonitorDO extends DurableObject {
   const controller=new AbortController();const transport=createReadonlyTransport({connect:websocketConnector(this.env.RPC_WSS_URL),connectAttempts:1,requestTimeoutMs:20000,connectTimeoutMs:5000});
   const timer=setTimeout(()=>{controller.abort();transport.close();},context.baseline.policy.runTimeoutMs);
   try{
-   const snapshot=await monitorSnapshot(collectorOptions(context),{readProvider:{request:args=>{diagnostics.requestedReads++;if(args.method==='eth_getLogs')diagnostics.logReads++;return transport.request(args,{signal:controller.signal});}}});
+   const snapshot=await monitorSnapshot(collectorOptions(context),{readProvider:monitorReadProvider(transport,controller.signal,diagnostics)});
    return JSON.parse(JSON.stringify(snapshot,(_key,value)=>typeof value==='bigint'?value.toString():value));
   }finally{clearTimeout(timer);transport.close();this.writeMeta('lastCollectionUsage',{...diagnostics,elapsedMs:Math.ceil(performance.now()-started),transport:transport.stats()});}
  }
