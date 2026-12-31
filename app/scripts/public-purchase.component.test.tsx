@@ -4,6 +4,7 @@ import { MemoryRouter, Routes, Route, Link } from 'react-router-dom';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { PublicPurchase } from '../src/PublicPurchase';
+import { PUBLIC_MAINNET } from '../src/publicMainnet';
 import { recoverySession } from '../src/purchaseRecoverySession.mjs';
 import type { RecoveryResult } from '../src/purchaseRecovery.mjs';
 const h = vi.hoisted(() => ({ engines: new Map<string, any>(), settled: vi.fn(), guarded: vi.fn() }));
@@ -28,12 +29,12 @@ function fixture(status=2n) {
   const client: any = {getBlock:vi.fn(async()=>({number:123n,timestamp:2000000000n})),readContract:vi.fn(async({functionName}:any)=>functionName==='getLine'?{state:1n}:status)};
   return {engine,client,digest,delivered,archived,replaceSaved:(record:any)=>{saved=record;}};
 }
-function Host({client, loadedLine = null, lineId = '', onDeliveryChecked, profile = deployment, lineSelectionManaged = false}: {lineSelectionManaged?: boolean; profile?:any; client:any; loadedLine?:any; lineId?:string; onDeliveryChecked?:(check:any)=>void}) {
+function Host({client, wallet = account, loadedLine = null, lineId = '', onDeliveryChecked, profile = deployment, lineSelectionManaged = false}: {wallet?: `0x${string}`; lineSelectionManaged?: boolean; profile?:any; client:any; loadedLine?:any; lineId?:string; onDeliveryChecked?:(check:any)=>void}) {
   const [busy,setBusy]=useState('');
   return <MemoryRouter initialEntries={['/start/purchase']}>
     <Link to="/other">Leave funding</Link><Link to="/start/purchase">Return to purchase</Link>
     <Routes><Route path="/other" element={<p>Other page</p>}/><Route path="/start/purchase" element={<PublicPurchase
-      account={account} correctNetwork deployment={profile} service={service} client={client} busy={busy} setBusy={setBusy}
+      account={wallet} correctNetwork deployment={profile} service={service} client={client} busy={busy} setBusy={setBusy}
       lineSelectionManaged={lineSelectionManaged} fundingPending={false} lineId={lineId} loadedLine={loadedLine} onLineIdChange={()=>{}} onPurchaseChanged={async()=>{}} onDeliveryChecked={onDeliveryChecked}/>}/></Routes>
   </MemoryRouter>;
 }
@@ -389,6 +390,65 @@ test('workspace owns line selection while purchase review waits for a selected l
   expect(review.disabled).toBe(true);
   fireEvent.click(review);
   expect(f.engine.prepare).not.toHaveBeenCalled();
+});
+
+test('switching from the agent to a separate sponsor closes review and preserves the agent purchase', async () => {
+  const f = fixture(0n);
+  const sponsor = '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  const saved = f.engine.load();
+  saved.intent.typedData.message.sponsor = sponsor;
+  f.replaceSaved({ ...saved, stage: 'prepared' });
+  const sponsorEngine = { load: () => null, listArchived: () => [], prepare: vi.fn() };
+  h.engines.set(sponsor, sponsorEngine);
+  const line = { lineId: saved.intent.typedData.message.lineId, agent: account, stateName: 'OPEN' };
+  const host = (wallet: typeof account | typeof sponsor) => <Host client={f.client} profile={PUBLIC_MAINNET} wallet={wallet}
+    lineSelectionManaged lineId={line.lineId} loadedLine={line}/>;
+  const view = render(host(account));
+  const savedReview = await screen.findByRole('button', { name: 'Review saved purchase' });
+  await waitFor(() => expect(savedReview.hasAttribute('disabled')).toBe(false));
+  fireEvent.click(savedReview);
+  await screen.findByRole('alertdialog');
+  view.rerender(host(sponsor));
+  const review = await screen.findByRole('button', { name: 'Review service purchase' });
+  expect(screen.queryByRole('alertdialog')).toBeNull();
+  expect(review.hasAttribute('disabled')).toBe(true);
+  const hint = document.getElementById(review.getAttribute('aria-describedby')!);
+  expect(hint?.textContent).toContain('agent wallet');
+  expect(hint?.textContent).toContain(account);
+  fireEvent.submit(review.closest('form')!);
+  expect(sponsorEngine.prepare).not.toHaveBeenCalled();
+  view.rerender(host(account));
+  await screen.findByText(f.digest);
+  await waitFor(() => expect(screen.getByRole('button', { name: 'Review saved purchase' }).hasAttribute('disabled')).toBe(false));
+  expect(screen.queryByRole('alertdialog')).toBeNull();
+  expect(f.engine.prepare).not.toHaveBeenCalled();
+  expect(f.engine.submit).not.toHaveBeenCalled();
+});
+
+test('a different agent on the selected line does not block recovery of an earlier paid purchase', async () => {
+  const f = fixture();
+  const line = { lineId: `0x${'66'.repeat(32)}`, agent: '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', stateName: 'OPEN' };
+  render(<Host client={f.client} lineSelectionManaged profile={PUBLIC_MAINNET} lineId={line.lineId} loadedLine={line}/>);
+  await screen.findByText(`original report ${counter}`);
+  expect(screen.getByRole('button', { name: 'Save report in this browser' }).hasAttribute('disabled')).toBe(false);
+  expect(f.engine.recover).toHaveBeenCalledTimes(1);
+  expect(f.engine.submit).not.toHaveBeenCalled();
+});
+
+test('only the matching loaded line can require a different agent wallet', () => {
+  const f = fixture(0n);
+  f.replaceSaved(null);
+  const line = { lineId: `0x${'ab'.repeat(32)}`, agent: '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', stateName: 'OPEN' };
+  const host = (lineId: string, agent = line.agent) => <Host client={f.client} profile={PUBLIC_MAINNET} lineSelectionManaged
+    lineId={lineId} loadedLine={{...line, agent}}/>;
+  const view = render(host(` 0x${'AB'.repeat(32)} `));
+  const review = screen.getByRole('button', { name: 'Review service purchase' });
+  expect(review.hasAttribute('disabled')).toBe(true);
+  view.rerender(host(`0x${'cd'.repeat(32)}`));
+  expect(review.hasAttribute('disabled')).toBe(false);
+  view.rerender(host(line.lineId, account));
+  expect(review.hasAttribute('disabled')).toBe(false);
+  expect(review.hasAttribute('aria-describedby')).toBe(false);
 });
 
 test('a pending provider check cannot continue after leaving and returning to the purchase', async () => {

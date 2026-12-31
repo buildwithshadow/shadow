@@ -12,14 +12,18 @@ import { createSelfServicePurchase, createGuardedMainnetPurchase, createSettledM
 export interface PublicService { name: string; provider: Address; endpoint: string; providerUrl: string; principal: string; sourcePayment: string; requestKind?: 'arc-wallet' }
 export function PublicPurchase({ account, correctNetwork, deployment, service, client, busy, setBusy, fundingPending, lineId, onLineIdChange, onPurchaseChanged, onDeliveryChecked, loadedLine = null, active = true, lineSelectionManaged = false }: {
   account: Address | null; correctNetwork: boolean; deployment: CandidateDeployment; service: PublicService; client: PublicClient;
-  busy: string; setBusy(value: string): void; fundingPending: boolean; lineId: string; onLineIdChange(value: string): void; onPurchaseChanged(lineId: string, transactionHash?: Hex): Promise<void>; onDeliveryChecked?: (check: CycleReportCheck) => void; loadedLine?: Pick<CandidateLine, 'lineId' | 'stateName'> | null; active?: boolean; lineSelectionManaged?: boolean;
+  busy: string; setBusy(value: string): void; fundingPending: boolean; lineId: string; onLineIdChange(value: string): void; onPurchaseChanged(lineId: string, transactionHash?: Hex): Promise<void>; onDeliveryChecked?: (check: CycleReportCheck) => void; loadedLine?: Pick<CandidateLine, 'lineId' | 'stateName' | 'agent'> | null; active?: boolean; lineSelectionManaged?: boolean;
 }) {
-  const closedLine = loadedLine?.stateName === 'CLOSED' && loadedLine.lineId.toLowerCase() === lineId.trim().toLowerCase();
+  const selectedLine = loadedLine?.lineId.toLowerCase() === lineId.trim().toLowerCase() ? loadedLine : null;
+  const closedLine = selectedLine?.stateName === 'CLOSED';
   const mainnet = deployment.chainId === 5042;
   const network = mainnet ? 'Arc mainnet' : 'Arc testnet';
   const currency = mainnet ? 'USDC' : 'test USDC';
   const chain = useMemo(() => candidateChainFor(deployment), [deployment]);
   const [record, setRecord] = useState<PurchaseRecord | null>(null);
+  // A saved purchase belongs to its original line, even if a different line is selected.
+  const requiredAgent = lineSelectionManaged && !record && account && selectedLine?.stateName === 'OPEN' &&
+    selectedLine.agent.toLowerCase() !== account.toLowerCase() ? selectedLine.agent : null;
   const [signingLineError, setSigningLineError] = useState('');
   const [signingLineCheck, setSigningLineCheck] = useState<{key:string; state:number} | null>(null);
   const signingKey = record ? `${record.intent.digest}:${record.stage}` : null;
@@ -215,7 +219,7 @@ export function PublicPurchase({ account, correctNetwork, deployment, service, c
   }, [engine, record?.intent.digest, active, correctNetwork, busy, needsRecovery, location.key, documentVisible, recoveryEpoch]);
 
   async function action(kind: 'prepare' | 'submit' | 'recover' | 'archive') {
-    if (!engine || ((kind === 'prepare' && closedLine) || (kind === 'submit' && recordLineClosed)) || inFlight.current || recoveryWalletBusy(walletWorkKey) || busy || !correctNetwork || (refused && (kind === 'prepare' || kind === 'submit')) || (kind === 'submit' && !signable) || (fundingPending && (kind === 'prepare' || kind === 'submit'))) return;
+    if (!engine || ((kind === 'prepare' && (closedLine || requiredAgent)) || (kind === 'submit' && recordLineClosed)) || inFlight.current || recoveryWalletBusy(walletWorkKey) || busy || !correctNetwork || (refused && (kind === 'prepare' || kind === 'submit')) || (kind === 'submit' && !signable) || (fundingPending && (kind === 'prepare' || kind === 'submit'))) return;
     inFlight.current = true; beginRecoveryWalletWork(walletWorkKey);
     const current = revision.current;
     let recoveryFailed = false;
@@ -359,10 +363,11 @@ export function PublicPurchase({ account, correctNetwork, deployment, service, c
       <li data-state={refused || record?.stage === 'delivered' && result ? 'current' : 'upcoming'} aria-current={refused || record?.stage === 'delivered' && result ? 'step' : undefined}><span className="purchaseStepNumber" aria-hidden="true">6</span><span className="purchaseStepLabel">Recover or archive</span></li>
     </ol>}
     {blocker && <p id="purchase-blocker" role="status">{blocker}</p>}
+    {requiredAgent && !blocker && <p id="purchase-agent-hint" role="status">Only the agent wallet can buy on this line. Switch to <code>{requiredAgent}</code> or ask the agent to open the link.</p>}
     {!record && !completedView && <form onSubmit={event => { event.preventDefault(); void action('prepare'); }}>
       {!lineSelectionManaged && <div className="fundingField"><label htmlFor="purchase-line">Funding line ID</label>
         <input id="purchase-line" value={lineId} onChange={event => onLineIdChange(event.target.value)} required disabled={Boolean(busy)} autoComplete="off" spellCheck={false} />
-      </div>}{lineSelectionManaged && <p>Selected line <code>{lineId || "Choose a funding line above"}</code></p>}<button type="submit" className="fundingPrimary" disabled={disabled || !lineId.trim()} aria-describedby={blocker ? 'purchase-blocker' : undefined}>Review service purchase</button>
+      </div>}{lineSelectionManaged && <p>Selected line <code>{lineId || "Choose a funding line above"}</code></p>}<button type="submit" className="fundingPrimary" disabled={disabled || Boolean(requiredAgent) || !lineId.trim()} aria-describedby={blocker ? 'purchase-blocker' : requiredAgent ? 'purchase-agent-hint' : undefined}>Review service purchase</button>
     </form>}
     {completedView && <dl className="fundingDetails"><div><dt>Closed line</dt><dd><code>{lineId}</code></dd></div></dl>}
     {record && <>
