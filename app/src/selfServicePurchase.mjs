@@ -491,6 +491,7 @@ function createPurchase({
           method: "eth_signTypedData_v4",
           params: [account, intent.externalSignerTypedData],
         });
+        checkReview();
         await connected();
         assert(
           await client.verifyTypedData({

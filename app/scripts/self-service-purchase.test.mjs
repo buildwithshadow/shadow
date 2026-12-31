@@ -494,7 +494,7 @@ test("late provider success beyond the readiness deadline cannot request a payme
  assert.equal(h.acceptanceRequests.length,1);assert.deepEqual(h.counts(),{signs:1,sends:0});assert.equal(flow.load().stage,'prepared');
 });
 
-for (const phase of ['retry delay', 'provider response', 'simulation']) {
+for (const phase of ['wallet signature', 'retry delay', 'provider response', 'simulation']) {
   test(`a new payment record during the ${phase} blocks the old attempt and stays intact`, async () => {
     let h, changedRecord;
     function markSubmitted() {
@@ -510,6 +510,15 @@ for (const phase of ['retry delay', 'provider response', 'simulation']) {
         if (phase === 'provider response' && h.acceptanceRequests.length === 2) markSubmitted();
       },
     });
+    if (phase === 'wallet signature') {
+      const sign = h.wallet.request;
+      h.wallet.request = async args => {
+        const signature = await sign(args);
+        markSubmitted();
+        return signature;
+      };
+      h.client.verifyTypedData = async () => assert.fail('A stale signature must be discarded immediately');
+    }
     if (phase === 'simulation') h.client.simulateContract = async () => {
       markSubmitted();
       return { result: [true, 0] };
@@ -518,7 +527,7 @@ for (const phase of ['retry delay', 'provider response', 'simulation']) {
     const prepared = await flow.prepare(lineId, 'check-saved-stage');
     await assert.rejects(flow.submit(prepared.intent.digest), /saved purchase changed/);
     assert.deepEqual(h.counts(), { signs: 1, sends: 0 });
-    assert.equal(h.acceptanceRequests.length, phase === 'retry delay' ? 1 : 2);
+    assert.equal(h.acceptanceRequests.length, phase === 'wallet signature' ? 0 : phase === 'retry delay' ? 1 : 2);
     assert.equal([...h.data.values()][0], changedRecord);
     await assert.rejects(flow.submit(prepared.intent.digest), /reconciliation/);
   });
