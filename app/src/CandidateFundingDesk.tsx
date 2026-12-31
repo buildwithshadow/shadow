@@ -966,7 +966,7 @@ export function CandidateFundingDesk({ deployment = LEGACY_FUNDING, service, mai
       </div>}
     </section>;
   const purchasePanel = service && <div className="fundingSlot" ref={purchaseSlot} hidden={guided ? journeyStep !== 'purchase' : role === "sponsor"}><PublicPurchase active={!guided || journeyStep === 'purchase'} account={account} correctNetwork={correctNetwork} deployment={deployment} service={service}
-      client={client} busy={busy} setBusy={setBusy} fundingPending={Boolean(pending || journalError || gatewayHeld)} onPurchaseChanged={refreshPurchaseLine} onDeliveryChecked={deliveryChecked} lineId={lineId} onLineIdChange={updateLineId} loadedLine={line} lineSelectionManaged={mainnet && deployment.selfRegistration} /></div>;
+      client={client} busy={busy} setBusy={setBusy} fundingPending={Boolean(pending || journalError || gatewayHeld)} onPurchaseChanged={refreshPurchaseLine} onDeliveryChecked={deliveryChecked} lineId={lineId} onLineIdChange={updateLineId} loadedLine={line} canShareLine={shareable} lineSelectionManaged={mainnet && deployment.selfRegistration} /></div>;
   const transactionDialog = <dialog ref={dialog} className="fundingDialog" data-action={prepared?.kind} role="alertdialog" aria-labelledby="funding-review-title" aria-describedby="funding-review-description" tabIndex={-1}
       onCancel={(event) => { if (submitting.current) event.preventDefault(); else setPrepared(null); }}
       onKeyDown={(event) => {

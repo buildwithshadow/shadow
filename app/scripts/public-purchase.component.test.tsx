@@ -29,13 +29,13 @@ function fixture(status=2n) {
   const client: any = {getBlock:vi.fn(async()=>({number:123n,timestamp:2000000000n})),readContract:vi.fn(async({functionName}:any)=>functionName==='getLine'?{state:1n}:status)};
   return {engine,client,digest,delivered,archived,replaceSaved:(record:any)=>{saved=record;}};
 }
-function Host({client, wallet = account, loadedLine = null, lineId = '', onDeliveryChecked, profile = deployment, lineSelectionManaged = false}: {wallet?: `0x${string}`; lineSelectionManaged?: boolean; profile?:any; client:any; loadedLine?:any; lineId?:string; onDeliveryChecked?:(check:any)=>void}) {
+function Host({client, wallet = account, loadedLine = null, lineId = '', onDeliveryChecked, profile = deployment, lineSelectionManaged = false, canShareLine = false}: {wallet?: `0x${string}`; lineSelectionManaged?: boolean; canShareLine?: boolean; profile?:any; client:any; loadedLine?:any; lineId?:string; onDeliveryChecked?:(check:any)=>void}) {
   const [busy,setBusy]=useState('');
   return <MemoryRouter initialEntries={['/start/purchase']}>
     <Link to="/other">Leave funding</Link><Link to="/start/purchase">Return to purchase</Link>
     <Routes><Route path="/other" element={<p>Other page</p>}/><Route path="/start/purchase" element={<PublicPurchase
       account={wallet} correctNetwork deployment={profile} service={service} client={client} busy={busy} setBusy={setBusy}
-      lineSelectionManaged={lineSelectionManaged} fundingPending={false} lineId={lineId} loadedLine={loadedLine} onLineIdChange={()=>{}} onPurchaseChanged={async()=>{}} onDeliveryChecked={onDeliveryChecked}/>}/></Routes>
+      lineSelectionManaged={lineSelectionManaged} canShareLine={canShareLine} fundingPending={false} lineId={lineId} loadedLine={loadedLine} onLineIdChange={()=>{}} onPurchaseChanged={async()=>{}} onDeliveryChecked={onDeliveryChecked}/>}/></Routes>
   </MemoryRouter>;
 }
 beforeEach(()=>{
@@ -402,7 +402,7 @@ test('switching from the agent to a separate sponsor closes review and preserves
   h.engines.set(sponsor, sponsorEngine);
   const line = { lineId: saved.intent.typedData.message.lineId, agent: account, stateName: 'OPEN' };
   const host = (wallet: typeof account | typeof sponsor) => <Host client={f.client} profile={PUBLIC_MAINNET} wallet={wallet}
-    lineSelectionManaged lineId={line.lineId} loadedLine={line}/>;
+    lineSelectionManaged canShareLine={wallet === sponsor} lineId={line.lineId} loadedLine={line}/>;
   const view = render(host(account));
   const savedReview = await screen.findByRole('button', { name: 'Review saved purchase' });
   await waitFor(() => expect(savedReview.hasAttribute('disabled')).toBe(false));
@@ -415,6 +415,8 @@ test('switching from the agent to a separate sponsor closes review and preserves
   const hint = document.getElementById(review.getAttribute('aria-describedby')!);
   expect(hint?.textContent).toContain('agent wallet');
   expect(hint?.textContent).toContain(account);
+  expect(hint?.textContent).toContain('Funding line overview');
+  expect(hint?.textContent).toContain('Send this link to your agent');
   fireEvent.submit(review.closest('form')!);
   expect(sponsorEngine.prepare).not.toHaveBeenCalled();
   view.rerender(host(account));
@@ -444,6 +446,7 @@ test('only the matching loaded line can require a different agent wallet', () =>
   const view = render(host(` 0x${'AB'.repeat(32)} `));
   const review = screen.getByRole('button', { name: 'Review service purchase' });
   expect(review.hasAttribute('disabled')).toBe(true);
+  expect(document.getElementById(review.getAttribute('aria-describedby')!)?.textContent).not.toContain('link');
   view.rerender(host(`0x${'cd'.repeat(32)}`));
   expect(review.hasAttribute('disabled')).toBe(false);
   view.rerender(host(line.lineId, account));
