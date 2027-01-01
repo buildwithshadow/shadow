@@ -1,6 +1,18 @@
+import { lineBudgetIssue } from './lineBudget.mjs';
 import { formatUnits, isAddress, zeroHash, type Hash } from 'viem';
 import type { CandidateDeployment, CandidateLine } from './candidateFunding';
 import type { PurchaseRecord } from './selfServicePurchase.mjs';
+
+// Explain known line restrictions from the latest chain snapshot. The purchase
+// engine still checks the provider, current terms and chain state before signing.
+export function servicePurchaseIssue(line: CandidateLine, price: bigint): string | null {
+  if (line.stateName === 'DEFAULTED') return 'This line has defaulted and cannot fund a new purchase.';
+  if (line.stateName === 'DRAWN' || line.principalOutstanding > 0n) return 'Repay the current purchase before starting another.';
+  if (line.stateName !== 'OPEN') return 'This line is not open for new purchases.';
+  if (line.expiry <= line.observedTimestamp) return 'This line has expired for new purchases.';
+  if (!line.sponsorAllowed || line.spendsPaused) return 'New purchases are currently restricted.';
+  return lineBudgetIssue(line, price, line.observedTimestamp);
+}
 
 // These observations are produced only after the purchase engine rechecks the
 // original payment and signed result. They are visit-local, never imported as

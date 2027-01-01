@@ -1,7 +1,7 @@
 import { arcTestnetRpcUrl, arcTestnetWalletParameters } from "../arcTestnetNetwork.mjs";
 import routeMetadata from "../routeMetadata.json" with { type: "json" };
 import { useEffect, useMemo, useState } from "react";
-import { CircleWalletDiagnostic } from "./CircleWalletDiagnostic";
+import { WalletCheckRoute } from "./WalletCheckRoute";
 import { MainnetFundingPage } from "./MainnetFundingPage";
 import { GUARDED_TESTNET, GUARDED_TESTNET_SERVICE } from "./guardedTestnet";
 import { PUBLIC_TESTNET, PUBLIC_TEST_SERVICE } from "./publicTestnet";
@@ -36,15 +36,7 @@ import {
   type Hash,
   type Hex,
 } from "viem";
-import {
-  toCircleSmartAccount,
-  toModularTransport,
-  toPasskeyTransport,
-  toWebAuthnCredential,
-  WebAuthnMode,
-  getUserOperationGasPrice,
-  type WebAuthnCredential,
-} from "@circle-fin/modular-wallets-core";
+import type { WebAuthnCredential } from "@circle-fin/modular-wallets-core";
 import { createBundlerClient, toWebAuthnAccount } from "viem/account-abstraction";
 import { createPublicClient as createClient, encodeFunctionData, http, type PublicClient } from "viem";
 import {
@@ -5606,7 +5598,16 @@ function base64UrlToBytes(b64url: string): Uint8Array {
   return out;
 }
 
-function ModularWalletCard() {
+// A caller must load the optional SDK before rendering this legacy card.
+function ModularWalletCard({ circle }: { circle: typeof import("@circle-fin/modular-wallets-core") }) {
+  const {
+    toCircleSmartAccount,
+    toModularTransport,
+    toPasskeyTransport,
+    toWebAuthnCredential,
+    WebAuthnMode,
+    getUserOperationGasPrice,
+  } = circle;
   const clientKey = (import.meta.env.VITE_CIRCLE_CLIENT_KEY || "").trim();
   const clientUrl = (import.meta.env.VITE_CIRCLE_CLIENT_URL || "").trim();
 
@@ -6356,6 +6357,6 @@ function ModularWalletCard() {
 
 createRoot(document.getElementById("root")!).render(
   <BrowserRouter>
-    {window.location.pathname.replace(/\/$/, "") === "/wallet-check" ? <CircleWalletDiagnostic /> : <App />}
+    {window.location.pathname.replace(/\/$/, "") === "/wallet-check" ? <WalletCheckRoute /> : <App />}
   </BrowserRouter>
 );

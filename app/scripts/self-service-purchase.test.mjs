@@ -64,9 +64,17 @@ function setup({mainnet=false,providerCode='0x',bindingVersion=2n,acceptanceResp
           epoch: 1n,
           state: 1,
           availableReserve: 100000n,
+          principalOutstanding: 0n,
+          lineSpendCap: 100000n,
+          dailySpendCap: 100000n,
+          cumulativePrincipalPaid: 0n,
+          day: 0n,
+          spentToday: 0n,
           expiry: 10000n,
           maximumRepaymentWindow: 3600n,
         },
+        spendsPaused: false,
+        sponsorAllowed: true,
         activeLineId: lineId,
         minimumRepaymentWindow: 60n,
         repaymentBindingVersion: bindingVersion,
@@ -589,3 +597,64 @@ for (const [outcome, stage] of [['hash', 'delivered'], ['rejection', 'delivered'
     assert.deepEqual(h.counts(), { signs: 1, sends: 1 });
   });
 }
+
+for (const [label, changes, expected] of [
+  ['exhausted total', { lines: { cumulativePrincipalPaid: 100000n } }, /remaining total limit/],
+  ['insufficient total', { lines: { cumulativePrincipalPaid: 95001n } }, /remaining total limit/],
+  ['daily limit', { lines: { spentToday: 95001n } }, /remaining daily limit/],
+  ['paused', { spendsPaused: true }, /restricted/],
+  ['sponsor disabled', { sponsorAllowed: false }, /restricted/],
+]) {
+  test('manual purchase preparation and later signing honor the same ' + label + ' check', async () => {
+    const h = setup({mainnet: true}), flow = h.create();
+    const read = h.client.readContract;
+    let restricted = true;
+    h.client.readContract = async args => {
+      const original = await read(args);
+      if (!restricted || !(args.functionName in changes)) return original;
+      assert.equal(args.blockNumber, 123n);
+      return args.functionName === 'lines' ? {...original, ...changes.lines} : changes[args.functionName];
+    };
+    await assert.rejects(flow.prepare(lineId, 'direct-id'), expected);
+    assert.equal(h.data.size, 0);
+    restricted = false;
+    const prepared = await flow.prepare(lineId, 'now-allowed');
+    restricted = true;
+    await assert.rejects(flow.submit(prepared.intent.digest), expected);
+    assert.deepEqual(h.counts(), {sends:0, signs:0});
+    assert.equal(flow.load().intent.digest, prepared.intent.digest);
+    assert.equal(h.acceptanceRequests.length, 0);
+  });
+}
+
+test('the exact budget works after UTC rollover with all review reads on one block', async () => {
+  const h = setup({mainnet: true}), flow = h.create();
+  const read = h.client.readContract;
+  h.advance(86400n);
+  h.client.readContract = async args => {
+    const original = await read(args);
+    if (args.functionName === 'repaymentBindingVersion') return original;
+    assert.equal(args.blockNumber, 123n);
+    return args.functionName === 'lines'
+      ? {...original, expiry: 100000n, cumulativePrincipalPaid: 95000n, spentToday: 100000n} : original;
+  };
+  const prepared = await flow.prepare(lineId, 'next-day');
+  assert.equal(prepared.stage, 'prepared');
+  assert.deepEqual(h.counts(), {sends:0, signs:0});
+});
+
+test('a failed line read leaves no following checks queued during preparation or signing', async () => {
+  for (const stage of ['prepare', 'submit']) {
+    const h = setup({mainnet: true}), flow = h.create();
+    const record = stage === 'submit' ? await flow.prepare(lineId, 'first') : null;
+    const calls = [], read = h.client.readContract;
+    h.client.readContract = async args => {
+      if (args.functionName !== 'repaymentBindingVersion') calls.push(args.functionName);
+      if (args.functionName === 'lines') throw Error('Line temporarily unavailable');
+      return read(args);
+    };
+    await assert.rejects(record ? flow.submit(record.intent.digest) : flow.prepare(lineId, 'direct'), /Line temporarily unavailable/);
+    assert.deepEqual(calls, ['lines']);
+    assert.deepEqual(h.counts(), {sends:0, signs:0});
+  }
+});

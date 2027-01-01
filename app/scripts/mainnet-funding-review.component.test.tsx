@@ -4,7 +4,7 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 const h = vi.hoisted(() => ({ snapshot: vi.fn(), line: vi.fn(), receipt: vi.fn(), reconcile: vi.fn(), chain: vi.fn(), code: vi.fn(), pending: null as any, kit: null as any }));
 vi.mock('../src/candidateFunding', async original => {
   const actual = await original<any>();
-  return { ...actual, createCandidateFundingKit: () => h.kit, createSettledPublicMainnetFundingKit: () => h.kit };
+  return { ...actual, createCandidateFundingKit: () => h.kit, createSettledPublicMainnetFundingKit: () => h.kit, createPublicMainnetFundingKit: () => h.kit };
 });
 vi.mock('viem', async original => ({ ...await original<any>(), createPublicClient: () => ({ waitForTransactionReceipt: h.receipt, getChainId: h.chain, getCode: h.code }) }));
 vi.mock('../src/PublicPurchase', () => ({ PublicPurchase: ({ loadedLine, onPurchaseChanged }: any) => <><output>Loaded reserve: {loadedLine ? String(loadedLine.availableReserve) : 'none'}</output><button onClick={() => void onPurchaseChanged(lineId, txHash)}>Observe confirmed purchase</button></> }));
@@ -12,6 +12,7 @@ vi.mock('../src/CircleAgentHandoff', () => ({ CircleAgentHandoff: () => null }))
 vi.mock('../src/FundingCycleTracker', () => ({ LineLifecycle: () => null, useCycleReportChecks: () => ({ reports: [], deliveryChecked: () => {} }) }));
 import { CandidateFundingDesk } from '../src/CandidateFundingDesk';
 import { CANDIDATE_FUNDING } from '../src/candidateFunding';
+import { LEGACY_PUBLIC_MAINNET as legacy } from '../src/legacyPublicMainnet';
 import { PUBLIC_MAINNET } from '../src/publicMainnet';
 const mainnet = PUBLIC_MAINNET;
 const account = '0x1111111111111111111111111111111111111111';
@@ -216,4 +217,59 @@ test('agent line reads do not compete with unused sponsor state, which loads on 
   fireEvent.click(screen.getByRole('button',{name:'I am sponsoring'}));
   await screen.findByText('1 USDC available');
   expect(h.snapshot).toHaveBeenCalled();
+});
+
+test('the original release stays pinned when a sponsor leaves an unversioned earlier line', async () => {
+  render(<MemoryRouter initialEntries={['/mainnet?line=' + lineId]}><Path/><CandidateFundingDesk deployment={legacy} service={service} mainnetRelease="legacy"/></MemoryRouter>);
+  await screen.findByText('Line open');
+  fireEvent.click(screen.getByRole('button', {name:'I am sponsoring'}));
+  const query = new URL(screen.getByTestId('path').textContent!, window.location.origin).searchParams;
+  expect(query.get('role')).toBe('sponsor');
+  expect(query.get('deployment')).toBe('legacy');
+  expect(query.has('line')).toBe(false);
+});
+
+test.each(['settled','legacy'] as const)('recovery from %s leads to the original wallet journal without forwarding the current line', async current => {
+  const other = current === 'settled' ? 'legacy' : 'settled';
+  const otherContract = current === 'settled' ? legacy.address : mainnet.address;
+  const key = 'shadow.public-purchase.v1:5042:' + otherContract + ':' + account;
+  const saved = JSON.stringify({stage:'submitted'});
+  window.localStorage.setItem(key, saved);
+  render(<MemoryRouter initialEntries={['/mainnet?deployment=' + current + '&line=' + lineId]}>
+    <Path/><CandidateFundingDesk deployment={current === 'settled' ? mainnet : legacy} service={service} mainnetRelease={current}/>
+  </MemoryRouter>);
+  const check = await screen.findByRole('button', {name:'Check payment & recover result'});
+  expect(screen.getByText(/Keep this wallet connected/i)).toBeTruthy();
+  fireEvent.click(check);
+  const url = new URL(screen.getByTestId('path').textContent!, window.location.origin);
+  expect(url.pathname).toBe('/mainnet');
+  expect(url.searchParams.get('deployment')).toBe(other);
+  expect(url.searchParams.get('role')).toBe('agent');
+  expect(url.searchParams.has('line')).toBe(false);
+  expect(window.localStorage.getItem(key)).toBe(saved);
+  expect((window.ethereum!.request as any).mock.calls.every(([r]:any)=>['eth_accounts','eth_chainId'].includes(r.method))).toBe(true);
+});
+
+test('switching wallets during the confirmed line refresh releases the old loading state', async () => {
+  let active = account;
+  let changed!: () => void;
+  let finish!: (value: any) => void;
+  const agent = '0x8888888888888888888888888888888888888888';
+  const other = '0x' + '66'.repeat(32);
+  Object.defineProperty(window, 'ethereum', { configurable: true, value: {
+    request: vi.fn(async ({method}) => method === 'eth_accounts' ? [active] : '0x13b2'),
+    on: (event: string, handler: () => void) => { if (event === 'accountsChanged') changed = handler; },
+  }});
+  h.pending = {kind: 'open', account, nonce: '1', txHash, lineId, chainId: 5042};
+  h.line.mockImplementationOnce(() => new Promise(resolve => {finish = resolve;}))
+    .mockResolvedValue({...line, agent, lineId: other, spendsPaused: false, availableReserve: 75000n});
+  mount('/mainnet?deployment=settled&role=agent');
+  await screen.findByText(/Updating the funding line from the chain/);
+  await act(async () => { active = agent; changed(); });
+  await act(async () => { finish(line); });
+  fireEvent.change(screen.getByLabelText('Funding line ID'), {target: {value: other}});
+  fireEvent.click(screen.getByRole('button', {name:'Load line'}));
+  await screen.findByText('Loaded reserve: 75000');
+  expect(screen.queryByText(/Updating the funding line from the chain/)).toBeNull();
+  expect(h.reconcile).toHaveBeenCalledTimes(1);
 });

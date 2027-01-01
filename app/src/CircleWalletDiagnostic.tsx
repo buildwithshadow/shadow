@@ -10,7 +10,6 @@ import {
 } from "./walletDiagnosticPayload";
 import { candidateProbe } from "./walletCandidateProbePayload";
 import { assertCircleIntentWindow, parseBoundedCircleIntent, signedCircleIntentJson } from "./walletPayableIntent";
-import "./circleWalletDiagnostic.css";
 
 type CircleAccount = Awaited<ReturnType<typeof toCircleSmartAccount>>;
 const signatureAbi = parseAbi(["function isValidSignature(bytes32 hash, bytes signature) view returns (bytes4)"]);

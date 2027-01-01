@@ -43,6 +43,16 @@
 .fundingThree { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .fundingWide { grid-column: 1 / -1; }
 .fundingField { display: flex; flex-direction: column; gap: 9px; min-width: 0; font-size: 14px; }
+.fundingShare { margin-block: 16px; }
+.fundingShareRow { display: flex; flex-wrap: wrap; gap: 12px; }
+.fundingShareRow input { flex: 1 1 240px; min-width: 0; }
+.fundingShareRow button { flex: 0 1 auto; min-width: 9rem; scroll-margin-block-end: 52px; }
+.fundingShareRow button:hover:not(:disabled) { background: var(--surface-3); }
+.fundingShareRow input::selection { color: var(--cta-fg); background: var(--accent); }
+@media (max-width: 540px) { .fundingShareRow button { width: 100%; } }
+.fundingShareRow button[aria-disabled="true"] { cursor: progress; }
+.fundingShare small[role="status"]:empty { display: none; }
+.fundingShare small[data-copied="true"] { color: var(--copy); }
 .fundingField > label { font-weight: 600; }
 .fundingField input { color: var(--ink); background: var(--bg-2); border: 1px solid var(--border-strong); border-radius: 8px; min-height: 46px; width: 100%; padding: 11px 13px; font-size: 16px; }
 .fundingField small, .fundingActions small { color: var(--ink-soft); font-size: 13px; line-height: 1.5; }

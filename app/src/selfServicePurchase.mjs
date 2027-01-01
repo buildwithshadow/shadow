@@ -8,6 +8,7 @@ import {
 } from "viem";
 import abi from "../scripts/float-mainnet-abi.json" with { type: "json" };
 import { SETTLED_MAINNET_CANDIDATE } from "../settledMainnetCandidate.mjs";
+import { lineBudgetIssue } from "./lineBudget.mjs";
 import { readBoundedJson } from "./boundedResponse.mjs";
 
 // Wallet libraries can wrap an EIP-1193 rejection in several cause objects.
@@ -351,6 +352,15 @@ function createPurchase({
     );
     return file.typedData.message;
   }
+  // The RPC queue is serial. Stop at the first failed read so a retry never
+  // waits behind checks left over from an abandoned review.
+  async function checkPurchasing(line, price, block) {
+    const issue = lineBudgetIssue(line, price, block.timestamp);
+    assert(!issue, issue);
+    const restricted = "New purchases are currently restricted.";
+    assert((await read("spendsPaused", [], block.number)) === false, restricted);
+    assert((await read("sponsorAllowed", [line.sponsor], block.number)) === true, restricted);
+  }
   async function prepare(lineId, requestId) {
     lineId = typeof lineId === "string" ? lineId.trim() : lineId;
     assert(typeof lineId === "string" && /^0x[0-9a-fA-F]{64}$/.test(lineId), "Use the full funding line ID (0x followed by 64 hexadecimal characters).");
@@ -361,18 +371,17 @@ function createPurchase({
         /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(requestId),
       "A stable service request ID is required.",
     );
-    const line = await read("lines", [lineId]);
+    // A manually entered ID may have no displayed snapshot. Validate new
+    // authorizations on one block without changing saved purchase recovery.
+    const block = await client.getBlock();
+    const line = await read("lines", [lineId], block.number);
     assert(
       same(line.agent, account),
       "This wallet is not the agent authorized by the sponsor.",
     );
     assert(
-      Number(line.state) === 1,
+      Number(line.state) === 1 && line.principalOutstanding === 0n,
       "Funding line must be open with no outstanding purchase.",
-    );
-    assert(
-      same(await read("activeLineId", [line.sponsor, account]), lineId),
-      "Funding line was replaced.",
     );
     const principal = BigInt(config.principal);
     assert(
@@ -381,8 +390,12 @@ function createPurchase({
         principal <= line.availableReserve,
       "Insufficient authorized funding.",
     );
-    const block = await client.getBlock();
-    const minimum = await read("minimumRepaymentWindow");
+    await checkPurchasing(line, principal, block);
+    assert(
+      same(await read("activeLineId", [line.sponsor, account], block.number), lineId),
+      "Funding line was replaced.",
+    );
+    const minimum = await read("minimumRepaymentWindow", [], block.number);
     const signatureExpiry = block.timestamp + 600n;
     // Give the purchase the sponsor-authorized window, capped by line expiry.
     // The earliest possible execution is now; later execution only widens its
@@ -401,7 +414,7 @@ function createPurchase({
       sponsor: line.sponsor,
       lineId,
       lineEpoch: line.epoch,
-      termsHash: await read("currentTermsHash", [lineId, provider]),
+      termsHash: await read("currentTermsHash", [lineId, provider], block.number),
       provider,
       endpointHash: textHash(config.endpoint),
       principal,
@@ -488,6 +501,7 @@ function createPurchase({
       assert(same(submissionLine.agent, account) && same(submissionLine.sponsor, intent.typedData.message.sponsor)
         && BigInt(submissionLine.epoch) === BigInt(intent.typedData.message.lineEpoch), 'Funding line identity changed. Review the current purchase before signing.');
       assert(submissionBlock.timestamp < BigInt(intent.typedData.message.signatureExpiry), 'The saved purchase authorization expired. Resolve it before preparing another.');
+      await checkPurchasing(submissionLine, BigInt(config.principal), submissionBlock);
       checkReview();
       if (record.stage === "prepared") {
         const signature = await wallet.request({
