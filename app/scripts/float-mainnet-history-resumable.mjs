@@ -1,4 +1,4 @@
-import { closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, unlinkSync, writeSync } from 'node:fs';
+import { closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, opendirSync, openSync, readdirSync, readFileSync, readSync, unlinkSync, writeSync } from 'node:fs';
 import { createHash, randomBytes } from 'node:crypto';
 import { join, resolve, sep } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -56,17 +56,22 @@ export function planWindows(first, last, width, maxPages) {
   return Array.from({ length: Number(count) }, (_, index) => ({ index, ...windowAt(first, last, width, index) }));
 }
 
+function captureBounds(pageWidth, overrides) {
+  must(typeof pageWidth === 'bigint' && pageWidth >= 1n && pageWidth <= HARD_LIMITS.pageWidth, 'BAD_OPTION', 'pageWidth out of range');
+  const bounds = { ...DEFAULT_BOUNDS, ...(overrides ?? {}) };
+  must(Object.keys(bounds).every(key => Object.hasOwn(DEFAULT_BOUNDS, key)), 'BAD_OPTION', 'unknown bound');
+  for (const key of Object.keys(DEFAULT_BOUNDS))
+    must(Number.isSafeInteger(bounds[key]) && bounds[key] >= 1 && bounds[key] <= HARD_LIMITS[key], 'BAD_OPTION', `${key} out of range`);
+  return bounds;
+}
+
 function normalizeOptions(raw) {
   must(raw && typeof raw === 'object', 'BAD_OPTION', 'options are required');
   const known = ['workspace', 'out', 'resume', 'providerFingerprint', 'pageWidth', 'bounds', 'anchor', 'clock', 'beforeWrite'];
   must(Object.keys(raw).every(key => known.includes(key)), 'BAD_OPTION', 'unknown option');
   const path = (name, value) => { must(typeof value === 'string' && value.length > 0 && value.length <= 4096 && !/[\0\r\n]/.test(value), 'BAD_OPTION', `${name} must be a plain path`); return resolve(value); };
   const pageWidth = raw.pageWidth ?? DEFAULT_PAGE_WIDTH;
-  must(typeof pageWidth === 'bigint' && pageWidth >= 1n && pageWidth <= HARD_LIMITS.pageWidth, 'BAD_OPTION', 'pageWidth out of range');
-  const bounds = { ...DEFAULT_BOUNDS, ...(raw.bounds ?? {}) };
-  must(Object.keys(bounds).every(key => Object.hasOwn(DEFAULT_BOUNDS, key)), 'BAD_OPTION', 'unknown bound');
-  for (const key of Object.keys(DEFAULT_BOUNDS))
-    must(Number.isSafeInteger(bounds[key]) && bounds[key] >= 1 && bounds[key] <= HARD_LIMITS[key], 'BAD_OPTION', `${key} out of range`);
+  const bounds = captureBounds(pageWidth, raw.bounds);
   // An opaque label, never a URL or credential. Only its digest is persisted.
   must(typeof raw.providerFingerprint === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{7,127}$/.test(raw.providerFingerprint), 'BAD_OPTION', 'providerFingerprint must be an opaque 8-128 character label (letters, digits, . _ -), never a URL or key');
   must(raw.resume === undefined || typeof raw.resume === 'boolean', 'BAD_OPTION', 'resume must be boolean');
@@ -113,7 +118,7 @@ async function rpc(meter, what, fn) {
 }
 
 // ---- filesystem: private, exclusive, no symlinks, atomic write-once ----
-function readRegular(path, maxBytes, code, sizeCode = code) {
+export function readRegular(path, maxBytes, code, sizeCode = code) {
   let fd;
   try { fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); } catch { fail(code, 'file is missing, unreadable or a symlink'); }
   try {
@@ -176,10 +181,12 @@ function expectedHeader(ctx, anchor) {
 }
 const encode = value => Buffer.from(canonicalJson(value));
 
-function readHeader(dir, ctx) {
-  const bytes = readRegular(join(dir, 'header.json'), 65_536, 'HEADER_INVALID');
-  let parsed;
-  try { parsed = JSON.parse(bytes.toString('utf8')); } catch { fail('HEADER_INVALID', 'header is not valid JSON'); }
+function savedHeader(dir, read = readRegular) {
+  const bytes = read(join(dir, 'header.json'), 65_536, 'HEADER_INVALID');
+  try { return { bytes, parsed: JSON.parse(bytes.toString('utf8')) }; } catch { fail('HEADER_INVALID', 'header is not valid JSON'); }
+}
+
+function validateHeader(ctx, { bytes, parsed }) {
   const a = parsed?.captureAnchor;
   must(exactKeys(a, ['blockNumber', 'blockHash']) && DECIMAL.test(a.blockNumber) && HASH.test(a.blockHash) && BigInt(a.blockNumber) > ctx.prev.blockNumber, 'HEADER_INVALID', 'header anchor is malformed');
   must(pageCountFor(ctx.first, BigInt(a.blockNumber), ctx.o.pageWidth) <= BigInt(ctx.o.bounds.maxPages), 'BOUND_PAGES', 'saved header exceeds the session page bound');
@@ -223,33 +230,70 @@ function parsePage(bytes, ctx, index) {
   return logs;
 }
 
-// Whole-sequence validation with the existing builder. The output is discarded:
-// it only proves the prefix and saved windows form one consistent ordered history.
+// Whole-sequence validation. Only a complete offline inspection compares
+// these bytes to a supplied candidate. Live capture still runs assemble().
 function validateSequence(ctx, pages) {
   const logs = [...pages.keys()].sort((a, b) => a - b).flatMap(i => pages.get(i));
-  try { buildNormalizedContent([...ctx.original.logs, ...logs], ctx.identity, ctx.anchor); } catch (error) {
+  try { return buildNormalizedContent([...ctx.original.logs, ...logs], ctx.identity, ctx.anchor); } catch (error) {
     fail('PAGES_INCONSISTENT', `saved windows conflict with the prefix or each other (${/^[A-Z_]+$/.test(error?.code) ? error.code : 'error'})`);
   }
 }
 
-function loadPages(dir, ctx) {
+// Stop at the first unexpected entry in an operator-supplied directory,
+// without allocating an unbounded listing or changing live resume order.
+function* offlineEntries(dir) {
+  const entries = opendirSync(dir);
+  try {
+    for (let entry; (entry = entries.readSync());) yield entry;
+  } finally { entries.closeSync(); }
+}
+
+function loadPages(dir, ctx, { read = readRegular, offline = false } = {}) {
   const { bounds } = ctx.o, pages = new Map();
+  const pageHashes = [];
   let bytesTotal = 0, logsTotal = 0;
   const allowed = new Set(['header.json', 'capture.lock']);
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+  const entries = offline ? offlineEntries(dir) : readdirSync(dir, { withFileTypes: true });
+  for (const entry of entries) {
+    if (offline) must(entry.name !== 'capture.lock', 'LOCKED', 'workspace is locked');
     const match = PAGE_NAME.exec(entry.name);
     must(entry.isFile() && (allowed.has(entry.name) || (match && Number(match[1]) < Number(ctx.pageCount))), 'WORKSPACE_UNEXPECTED_FILE', 'workspace holds an unexpected, non-regular or symlinked entry');
     if (!match) continue;
     const index = Number(match[1]);
-    const bytes = readRegular(join(dir, entry.name), bounds.maxPageBytes, 'PAGE_INVALID', 'BOUND_PAGE_BYTES');
+    const bytes = read(join(dir, entry.name), bounds.maxPageBytes, 'PAGE_INVALID', 'BOUND_PAGE_BYTES');
     const logs = parsePage(bytes, ctx, index);
+    if (offline) pageHashes[index] = hashBytes(bytes);
     bytesTotal += bytes.length; logsTotal += logs.length;
     must(bytesTotal <= bounds.maxTotalBytes, 'BOUND_TOTAL_BYTES', 'saved pages exceed the total byte bound');
     must(logsTotal <= bounds.maxLogs, 'BOUND_LOGS', 'saved pages exceed the log bound');
     pages.set(index, logs);
   }
-  validateSequence(ctx, pages);
-  return { pages, bytesTotal, logsTotal };
+  const rebuilt = validateSequence(ctx, pages);
+  return { pages, bytesTotal, logsTotal, ...(offline ? { rebuilt, pageHashes } : {}) };
+}
+
+// Offline inspection never acquires a lock or infers source independence.
+// Only layout and the opaque source claim may come from the saved header.
+export function inspectCompletedWorkspace(dir, { baseline, identity, original, candidateBytes }, read = readRegular) {
+  checkWorkspace(dir);
+  const input = savedHeader(dir, read);
+  const saved = input.parsed;
+  must(typeof saved?.providerDigest === 'string' && /^[0-9a-f]{64}$/.test(saved.providerDigest)
+    && typeof saved.pageWidth === 'string' && DECIMAL.test(saved.pageWidth), 'HEADER_INVALID', 'invalid source or width');
+  const pageWidth = BigInt(saved.pageWidth);
+  const o = { pageWidth, bounds: captureBounds(pageWidth, saved.bounds), providerDigest: saved.providerDigest };
+  const prev = { blockNumber: BigInt(original.parsed.anchor.blockNumber), blockHash: original.parsed.anchor.blockHash };
+  const ctx = { o, identity, original, baseline, baselineHash: digestJson(baseline), prev, first: prev.blockNumber + 1n };
+  const { header, digest: headerDigest, anchor } = validateHeader(ctx, input);
+  const { pages, logsTotal, rebuilt, pageHashes } = loadPages(dir,
+    { ...ctx, headerDigest, anchor, pageCount: BigInt(header.pageCount) }, { read, offline: true });
+  must(pages.size === Number(header.pageCount), 'MISSING_WINDOW', 'incomplete workspace');
+  must(rebuilt.bytes.equals(candidateBytes), 'CANDIDATE_MISMATCH', 'candidate differs from the saved windows');
+  must(rebuilt.parsed.logs.every(log => log.blockNumber !== header.captureAnchor.blockNumber || log.blockHash === anchor.blockHash),
+    'ANCHOR_MISMATCH', 'an event conflicts with the candidate anchor');
+  return { providerDigest: o.providerDigest, headerSha256: headerDigest, pagesSha256: digestJson(pageHashes),
+    pages: pages.size, pageWidth: header.pageWidth, firstBlock: header.firstBlock, anchor: header.captureAnchor,
+    suffixLogCount: logsTotal, candidateSha256: hashBytes(candidateBytes) };
 }
 
 async function currentBlock(ctx, number) {
@@ -365,7 +409,7 @@ async function run(connection, manifestPath, rawBaseline, rawOptions, progress) 
 }
 
 function readHeaderInto(dir, ctx) {
-  const { header, digest, anchor } = readHeader(dir, ctx);
+  const { header, digest, anchor } = validateHeader(ctx, savedHeader(dir));
   return { header, headerDigest: digest, anchor: { ...anchor, blockNumber: anchor.blockNumber }, pageCount: BigInt(header.pageCount) };
 }
 

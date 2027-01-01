@@ -31,7 +31,21 @@ Private directories, exclusive locks, regular files, no symlink traversal at fil
 
 Local page digests detect corruption and inconsistent structure. They cannot prove that a provider returned every event. A valid omitted event can evade local validation. The source label and endpoint digest do not prove that two endpoints have independent infrastructure.
 
-Capture the entire suffix separately from another provider, using its own workspace and output. Compare complete overlapping history with `float-mainnet-history-renewal.mjs`, corroborate the chosen anchor and preserve the original prefix. Maintainer review and the existing protected installation process remain required. A saved page, complete candidate or successful comparison never establishes a healthy monitor or clears a hold by itself.
+Capture the entire suffix separately from another provider, using its own workspace and output. After both runs finish, leave each private workspace intact and run this offline check with the original protected inputs and both output files. No saved stdout is required.
+
+```sh
+node app/scripts/float-mainnet-history-evidence.mjs \
+  --manifest /protected/release.manifest.json \
+  --baseline /protected/phase.baseline.json \
+  --first-workspace /private/source-a-capture --first /private/source-a.unapproved.json \
+  --second-workspace /private/source-b-capture --second /private/source-b.unapproved.json
+```
+
+The check rejects locks, reused files or source bindings, and incomplete or inconsistent workspaces. It rebuilds each candidate byte for byte from the protected prefix and every planned window, including empty ones. It then runs the existing renewal comparison through the earlier anchor and selects only that candidate. The two captures may have different page widths.
+
+Exit 0 prints one unapproved JSON report on stdout. It includes the protected input and candidate hashes, header hashes, page counts, coverage and selected capture. Each `pagesSha256` hashes the canonical JSON array of lowercase SHA-256 file digests in page index order. Exit 1 indicates failed validation and exit 2 indicates invalid arguments. Both return JSON on stderr with `error.stage` and `error.code`. The check makes no RPC calls and writes no files.
+
+Changing either the source label or the URL changes the combined source digest. Verify successful capture, provider independence, coverage and the finalized canonical anchor separately. Both sessions reuse the same protected prefix. Preserve the original prefix and follow the [maintainer review and protected installation process](../ops/HISTORY_RENEWAL.md). A successful comparison never approves history, establishes a healthy monitor or clears a hold.
 
 ## Offline validation
 

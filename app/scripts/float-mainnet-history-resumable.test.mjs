@@ -1,16 +1,19 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createServer } from 'node:http';
 import { decodeFunctionData, encodeAbiParameters, keccak256, toBytes } from 'viem';
 import { connectCandidate, floatAbi, SPEND_INTENT_TYPE_STRING } from './float-mainnet-config.mjs';
 import { approvedHistoryIdentity } from './float-mainnet-approved-history.mjs';
-import { buildNormalizedContent, hashBytes } from './float-mainnet-history-validation.mjs';
+import { buildNormalizedContent, hashBytes, MAX_BYTES } from './float-mainnet-history-validation.mjs';
 import { compareHistoryRenewal } from './float-mainnet-history-renewal.mjs';
+import { historyEvidence } from './float-mainnet-history-evidence.mjs';
 import { captureHistoryExtension } from './float-mainnet-history-extension.mjs';
-import { canonicalJson } from './float-mainnet-monitor-policy.mjs';
+import { canonicalJson, digestJson } from './float-mainnet-monitor-policy.mjs';
 import { HARD_LIMITS, ResumableCaptureError, captureResumableHistory, encodePage, pageName, parseCliArgs, planWindows, runCli } from './float-mainnet-history-resumable.mjs';
 
 // Fully offline: fake connection, fake clock, temporary directories. No network.
@@ -22,10 +25,11 @@ const ANCHOR = 12n;
 
 // Previously approved prefix: anchor 2. Capture anchor 12, width 3 gives windows
 // [3-5] [6-8] [9-11] [12-12]; window [6-8] is empty.
-function fixture() {
+function fixture({ publicBaseline = false } = {}) {
+  const chainId = publicBaseline ? '5042' : '5042002';
   const dir = mkdtempSync(join(tmpdir(), 'resumable-'));
   const manifest = join(dir, 'manifest.json'), prefix = join(dir, 'prefix.json');
-  writeFileSync(manifest, JSON.stringify({ ok: true, chainId: '5042002', contract: { address: address(1) },
+  writeFileSync(manifest, JSON.stringify({ ok: true, chainId, contract: { address: address(1) },
     bytecode: { onchainRuntimeKeccak256: keccak256(RUNTIME) }, deployment: { blockNumber: '1' } }));
   const identity = approvedHistoryIdentity(manifest);
   const log = (n, index = 0, tx = n + 100) => ({ address: address(1), blockNumber: BigInt(n), blockHash: hash(n),
@@ -38,11 +42,15 @@ function fixture() {
     policy: { intervalMs: 1000, runTimeoutMs: 5000, maxHeartbeatAgeMs: 10000, maxBlockAgeSeconds: 120, maxIndexLagSeconds: 120, warnBeforeSeconds: 3600, requireIndex: false },
     approvedHistory: { file: prefix, sha256: hashBytes(original.bytes), anchorBlock: '2', anchorHash: hash(2) } };
   delete baseline.identity.manifestHash;
+  if (publicBaseline) {
+    baseline.schemaVersion = 2;
+    baseline.publicAdmission = { minimumRepaymentWindow: '3600', maximumRepaymentWindow: '86400' };
+  }
   const s = { finalized: ANCHOR, code: RUNTIME, hashes: new Map(), requests: [], blocks: [], rpc: 0, writes: 0, failFrom: null, onLogs: null, onBlock: null,
     anchorReads: 0, flipAt: null, logs: [log(4), log(5, 0, 105), log(5, 1, 105), log(9), log(12)] };
   const hashOf = n => s.hashes.get(n) ?? hash(Number(n));
   const forbidden = () => { s.writes++; throw Error('write attempted'); };
-  const connection = { chainId: 5042002n, address: address(1), deployBlock: 1n,
+  const connection = { chainId: BigInt(chainId), address: address(1), deployBlock: 1n,
     chain: { rpcUrls: { default: { http: [`https://rpc.example/v1/${SECRET}`] } } }, client: {
       transport: { url: `https://rpc.example/v1/${SECRET}` },
       sendTransaction: forbidden, writeContract: forbidden, sendRawTransaction: forbidden, signTransaction: forbidden,
@@ -705,5 +713,143 @@ test('final bytes do not depend on page width or on where interruptions fell', a
       }
       assert.deepEqual(result.bytes, expected, `width ${pageWidth} fail ${failFrom}`);
     } finally { f.cleanup(); }
+  }
+});
+
+// Exercise the offline command against real capture files made by the fake
+// clients. No success reports are written or supplied to the comparison.
+async function evidenceFixture(t, { sameSource = false, sameHeight = false, omit = false, publicBaseline = true } = {}) {
+  const f = fixture({ publicBaseline });
+  t.after(f.cleanup);
+  const paths = { manifest: f.manifest, baseline: join(f.dir, 'baseline.json'), first: f.out, 'first-workspace': f.ws,
+    second: join(f.dir, 'second.json'), 'second-workspace': join(f.dir, 'second-ws') };
+  writeFileSync(paths.baseline, JSON.stringify(f.baseline));
+  const first = await f.run();
+  if (!sameSource) f.connection.chain.rpcUrls.default.http[0] = 'https://second.invalid/';
+  if (omit) f.s.logs.shift();
+  f.s.finalized = sameHeight ? ANCHOR : 16n;
+  f.s.logs.push(f.log(13), f.log(16));
+  const second = await f.run({ workspace: paths['second-workspace'], out: paths.second, pageWidth: 4n,
+    providerFingerprint: sameSource ? 'provider-alpha-1' : 'provider-beta-22' });
+  f.reset();
+  return { ...f, paths, first, second };
+}
+
+test('offline evidence binds both exact outputs, their page sets and the protected baseline without changing any files', async t => {
+  const f = await evidenceFixture(t);
+  const { paths, first, second } = f;
+  const snapshot = () => readdirSync(f.dir, { recursive: true }).sort().map(name => {
+    const stat = statSync(join(f.dir, name), { bigint: true });
+    return [name, stat.size, stat.ctimeNs, stat.mtimeNs];
+  });
+  const before = snapshot();
+  const report = historyEvidence(paths);
+  assert.equal(report.ok, true, JSON.stringify(report));
+  assert.equal(report.approved, false);
+  assert.equal(report.requiresMaintainerReview, true);
+  assert.equal(report.sourceBindingsDiffer, true);
+  assert.equal(report.sourceIndependenceVerified, false);
+  assert.equal(report.finalityVerified, false);
+  assert.equal(report.captureExecutionVerified, false);
+  assert.equal(report.logCompletenessVerified, false);
+  assert.equal(report.expectedCurrentBaselineHash, first.provenance.expectedCurrentBaselineHash);
+  assert.equal(report.baselineSha256, hashBytes(readFileSync(paths.baseline)));
+  assert.equal(report.manifestSha256, hashBytes(readFileSync(paths.manifest)));
+  assert.equal(report.previousDigest, hashBytes(readFileSync(f.prefix)));
+  assert.equal(report.prefixLogCount, 1);
+  assert.equal(report.comparedThrough, '12');
+  assert.equal(report.selectedCapture, 'first');
+  assert.deepEqual(report.candidate, { sha256: first.sha256, anchor: first.parsed.anchor, logCount: 6 });
+  assert.equal(report.second.candidateSha256, second.sha256);
+  assert.equal(report.second.anchor.blockNumber, '16');
+  assert.equal(report.second.suffixLogCount, 7);
+  const header = readFileSync(join(f.ws, 'header.json'));
+  assert.deepEqual(report.first, { candidateSha256: first.sha256, pages: 4, pageWidth: '3', firstBlock: '3',
+    anchor: first.parsed.anchor, suffixLogCount: 5, headerSha256: hashBytes(header),
+    pagesSha256: digestJson(f.pages().map(name => hashBytes(readFileSync(join(f.ws, name))))) });
+  for (const value of [f.dir, SECRET, 'provider-alpha-1', 'second.invalid', JSON.parse(header).providerDigest, hash(104)])
+    assert.ok(!JSON.stringify(report).includes(value));
+  assert.deepEqual(historyEvidence(paths), report);
+  const reverse = historyEvidence({ ...paths, first: paths.second, second: paths.first,
+    'first-workspace': paths['second-workspace'], 'second-workspace': paths['first-workspace'] });
+  assert.equal(reverse.selectedCapture, 'second');
+  assert.deepEqual(reverse.candidate, report.candidate);
+  assert.deepEqual(snapshot(), before);
+  assert.equal(f.s.rpc, 0);
+  assert.equal(f.s.writes, 0);
+});
+
+test('offline evidence accepts equal bytes from distinct sessions at the same height and rejects a hard-linked output', async t => {
+  const { paths, first, second } = await evidenceFixture(t, { sameHeight: true, publicBaseline: false });
+  assert.deepEqual(first.bytes, second.bytes);
+  assert.equal(historyEvidence(paths).ok, true);
+  rmSync(paths.second);
+  linkSync(paths.first, paths.second);
+  assert.deepEqual(historyEvidence(paths).error, { stage: 'second', code: 'REUSED_INPUT' });
+});
+
+function editJson(path, mutate) {
+  const data = JSON.parse(readFileSync(path));
+  mutate(data);
+  writeFileSync(path, canonicalJson(data));
+}
+
+for (const [name, change, stage, code, options] of [
+  ['unapproved baseline', f => editJson(f.paths.baseline, b => { delete b.approvedHistory; }), 'baseline', 'NO_APPROVED_PREFIX'],
+  ['changed policy', f => editJson(f.paths.baseline, b => { b.owner = address(3); }), 'first', 'HEADER_MISMATCH'],
+  ['changed runtime', f => editJson(f.paths.baseline, b => { b.identity.runtimeCodeHash = hash(7); }), 'manifest', 'RUNTIME_MISMATCH'],
+  ['changed manifest bytes', f => writeFileSync(f.manifest, readFileSync(f.manifest) + '\n'), 'prefix', 'IDENTITY_MISMATCH'],
+  ['changed prefix', f => writeFileSync(f.prefix, '{}'), 'prefix', 'DIGEST_MISMATCH'],
+  ['wrong anchor', f => editJson(f.paths.baseline, b => { b.approvedHistory.anchorHash = hash(42); }), 'prefix', 'PREFIX_ANCHOR_MISMATCH'],
+  ['missing empty page', f => rmSync(pagePath(f, 1)), 'first', 'MISSING_WINDOW'],
+  ['active or stale lock', f => writeFileSync(join(f.ws, 'capture.lock'), SECRET), 'first', 'LOCKED'],
+  ['unexpected file', f => writeFileSync(join(f.ws, SECRET), ''), 'first', 'WORKSPACE_UNEXPECTED_FILE'],
+  ['shared workspace permissions', f => chmodSync(f.ws, 0o755), 'first', 'WORKSPACE_UNSAFE'],
+  ['foreign page', f => writeFileSync(pagePath(f, 1), readFileSync(join(f.paths['second-workspace'], pageName(1)))), 'first', 'PAGE_HEADER_BINDING'],
+  ['forged window', f => edit(f, 1, p => { p.toBlock = '9'; }), 'first', 'PAGE_BOUNDS'],
+  ['rehashed omission', f => edit(f, 0, p => p.logs.shift()), 'first', 'CANDIDATE_MISMATCH'],
+  ['malformed source', f => editJson(join(f.ws, 'header.json'), h => { h.providerDigest = SECRET; }), 'first', 'HEADER_INVALID'],
+  ['inflated bounds', f => editJson(join(f.ws, 'header.json'), h => { h.bounds.maxPages = HARD_LIMITS.maxPages + 1; }), 'first', 'BAD_OPTION'],
+  ['wrong candidate', f => writeFileSync(f.paths.second, f.first.bytes), 'second', 'CANDIDATE_MISMATCH'],
+  ['oversize candidate', f => truncateSync(f.paths.second, MAX_BYTES + 1), 'second', 'CANDIDATE_INVALID'],
+  ['rehashed event conflicting with the newer anchor beyond the overlap', f => {
+    edit({ ws: f.paths['second-workspace'] }, 3, p => { p.logs.at(-1).blockHash = hash(42); });
+    editJson(f.paths.second, c => { c.logs.at(-1).blockHash = hash(42); });
+  }, 'second', 'ANCHOR_MISMATCH'],
+  ['symlinked output', f => { rmSync(f.paths.second); symlinkSync(f.out, f.paths.second); }, 'second', 'CANDIDATE_INVALID'],
+  ['same workspace', f => { f.paths['second-workspace'] = f.ws; }, 'second', 'REUSED_INPUT'],
+  ['same source binding', () => {}, 'comparison', 'REUSED_SOURCE_BINDING', { sameSource: true }],
+  ['different overlap logs', () => {}, 'comparison', 'CAPTURES_DISAGREE', { omit: true }],
+  ['changed earlier page', f => {
+    const second = f.paths.second;
+    Object.defineProperty(f.paths, 'second', { get() { writeFileSync(pagePath(f, 0), '{}'); return second; } });
+  }, 'recheck', 'INPUT_CHANGED'],
+]) test('offline evidence refuses ' + name, async t => {
+  const f = await evidenceFixture(t, options);
+  change(f);
+  const report = historyEvidence(f.paths);
+  assert.equal(report.ok, false);
+  assert.equal(report.approved, false);
+  assert.equal(report.comparisonPassed, false);
+  assert.deepEqual(report.error, { stage, code });
+  assert.ok(!report.candidate && !JSON.stringify(report).includes(SECRET));
+  if (code === 'LOCKED') assert.equal(readFileSync(join(f.ws, 'capture.lock'), 'utf8'), SECRET);
+});
+
+test('offline evidence CLI emits a single redacted JSON report on the correct stream for each exit status', async t => {
+  const { paths, ws } = await evidenceFixture(t);
+  const script = fileURLToPath(new URL('./float-mainnet-history-evidence.mjs', import.meta.url));
+  const args = Object.entries(paths).flatMap(([key, value]) => ['--' + key, value]);
+  const run = (...extra) => spawnSync(process.execPath, [script, ...args, ...extra], { encoding: 'utf8', env: {}, timeout: 5000 });
+  const good = run();
+  assert.equal(good.status, 0, good.stderr);
+  assert.equal(good.stderr, '');
+  assert.deepEqual(JSON.parse(good.stdout), historyEvidence(paths));
+  writeFileSync(join(ws, 'header.json'), SECRET);
+  for (const [result, status, code] of [[run(), 1, 'HEADER_INVALID'], [run('--first', SECRET), 2, 'USAGE'], [run('--approve'), 2, 'USAGE']]) {
+    assert.equal(result.status, status);
+    assert.equal(result.stdout, '');
+    assert.equal(JSON.parse(result.stderr).error.code, code);
+    assert.ok(!result.stderr.includes(SECRET) && !result.stderr.includes(ws));
   }
 });

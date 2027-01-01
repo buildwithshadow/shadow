@@ -15,6 +15,8 @@ This offline advisory recommends maintenance when any observed cycle consumes at
 
 The report does not send notifications, change admission, approve history, or clear a hold. Keep scheduled advisory reporting separate from the payment gate. After deploying the runner update, wait for three completed cycles before using its timing output. A single healthy cycle does not establish sustainable capacity.
 
+For two completed resumable captures, use the [offline workspace evidence check](../docs/FLOAT_MAINNET_RESUMABLE_HISTORY.md#required-independent-comparison) to validate the saved pages and perform the comparison in step 2. Keep the provenance records and continue with the same review requirements in step 3.
+
 1. Produce two complete captures with `app/scripts/float-mainnet-history-capture.mjs`, using separately operated RPC backends and distinct output files. Preserve each capture command, time, successful exit status and source identity privately. Never interpret an RPC failure as an empty log range.
 2. Compare both captures against the currently protected prefix and its externally approved digest:
 
