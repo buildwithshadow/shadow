@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { parseUnits } from 'viem';
 import metadata from '../routeMetadata.json' with { type: 'json' };
-import { mainnetRelease } from '../src/mainnetRelease.ts';
+import { mainnetRelease, otherPurchaseRelease } from '../src/mainnetRelease.ts';
 import { PUBLIC_MAINNET, PUBLIC_MAINNET_SERVICE } from '../src/publicMainnet.ts';
 import { LEGACY_PUBLIC_MAINNET, LEGACY_PUBLIC_MAINNET_SERVICE } from '../src/legacyPublicMainnet.ts';
 
@@ -41,4 +41,26 @@ test('the shared mainnet preview distinguishes the report price from both lifeti
   ]);
   assert.match(description, /Reports cost [\d.]+ USDC each/);
   assert.match(description, /[\d.]+ USDC for legacy lines/);
+});
+
+test('purchase routing is scoped to this wallet and known mainnet releases, with local recovery first', () => {
+  const wallet = '0x' + '11'.repeat(20);
+  const store = new Map<string, string>();
+  const storage = { getItem: (key: string) => store.get(key) ?? null };
+  const key = (contract: string) => 'shadow.public-purchase.v1:5042:' + contract + ':' + wallet;
+  const current = key(PUBLIC_MAINNET.address), earlier = key(LEGACY_PUBLIC_MAINNET.address);
+  store.set(key('0x' + '33'.repeat(20)), '{"stage":"submitted"}');
+  assert.equal(otherPurchaseRelease('settled', wallet, storage), null);
+  store.set(earlier, '{"stage":"submitted"}');
+  assert.equal(otherPurchaseRelease('settled', wallet, storage), 'legacy');
+  assert.equal(otherPurchaseRelease('settled', '0x' + '22'.repeat(20), storage), null);
+  store.set(current, '{"stage":"prepared"}');
+  assert.equal(otherPurchaseRelease('settled', wallet, storage), null);
+  assert.equal(otherPurchaseRelease('legacy', wallet, storage), null);
+  store.set(earlier, '{"stage":"delivered"}');
+  assert.equal(otherPurchaseRelease('legacy', wallet, storage), 'settled');
+  store.set(current, 'broken');
+  assert.equal(otherPurchaseRelease('legacy', wallet, storage), 'settled');
+  store.set(current, '{"stage":"delivered"}');
+  assert.equal(otherPurchaseRelease('legacy', wallet, storage), null);
 });

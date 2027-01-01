@@ -16,6 +16,9 @@ vi.mock('../src/selfServicePurchase.mjs', () => ({
 const account = '0x1111111111111111111111111111111111111111';
 const deployment: any = {chainId:5042002,address:'0x3333333333333333333333333333333333333333',runtimeHash:`0x${'44'.repeat(32)}`};
 const service: any = {name:'Wallet report',provider:'0x2222222222222222222222222222222222222222',endpoint:'https://example.com/report',providerUrl:'https://example.com/provider',principal:'50000',sourcePayment:'unused'};
+const openTerms = { stateName: 'OPEN', sponsorAllowed: true, spendsPaused: false, principalOutstanding: 0n,
+  lineSpendCap: 100000n, cumulativePrincipalPaid: 50000n, availableReserve: 50000n,
+  day: 1n, spentToday: 0n, dailySpendCap: 50000n, observedTimestamp: 86401n, expiry: 400000n };
 let counter = 0;
 function fixture(status=2n) {
   const digest = `0x${(++counter).toString(16).padStart(64,'0')}`;
@@ -29,13 +32,13 @@ function fixture(status=2n) {
   const client: any = {getBlock:vi.fn(async()=>({number:123n,timestamp:2000000000n})),readContract:vi.fn(async({functionName}:any)=>functionName==='getLine'?{state:1n}:status)};
   return {engine,client,digest,delivered,archived,replaceSaved:(record:any)=>{saved=record;}};
 }
-function Host({client, wallet = account, loadedLine = null, lineId = '', onDeliveryChecked, profile = deployment, lineSelectionManaged = false, canShareLine = false}: {wallet?: `0x${string}`; lineSelectionManaged?: boolean; canShareLine?: boolean; profile?:any; client:any; loadedLine?:any; lineId?:string; onDeliveryChecked?:(check:any)=>void}) {
+function Host({client, wallet = account, loadedLine = null, lineId = '', onDeliveryChecked, profile = deployment, lineSelectionManaged = false, canShareLine = false, lineLoading = false, otherReleasePending = false}: {lineLoading?: boolean; otherReleasePending?: boolean; wallet?: `0x${string}`; lineSelectionManaged?: boolean; canShareLine?: boolean; profile?:any; client:any; loadedLine?:any; lineId?:string; onDeliveryChecked?:(check:any)=>void}) {
   const [busy,setBusy]=useState('');
   return <MemoryRouter initialEntries={['/start/purchase']}>
     <Link to="/other">Leave funding</Link><Link to="/start/purchase">Return to purchase</Link>
     <Routes><Route path="/other" element={<p>Other page</p>}/><Route path="/start/purchase" element={<PublicPurchase
       account={wallet} correctNetwork deployment={profile} service={service} client={client} busy={busy} setBusy={setBusy}
-      lineSelectionManaged={lineSelectionManaged} canShareLine={canShareLine} fundingPending={false} lineId={lineId} loadedLine={loadedLine} onLineIdChange={()=>{}} onPurchaseChanged={async()=>{}} onDeliveryChecked={onDeliveryChecked}/>}/></Routes>
+      lineSelectionManaged={lineSelectionManaged} canShareLine={canShareLine} lineLoading={lineLoading} otherReleasePending={otherReleasePending} fundingPending={false} lineId={lineId} loadedLine={loadedLine} onLineIdChange={()=>{}} onPurchaseChanged={async()=>{}} onDeliveryChecked={onDeliveryChecked}/>}/></Routes>
   </MemoryRouter>;
 }
 beforeEach(()=>{
@@ -400,7 +403,7 @@ test('switching from the agent to a separate sponsor closes review and preserves
   f.replaceSaved({ ...saved, stage: 'prepared' });
   const sponsorEngine = { load: () => null, listArchived: () => [], prepare: vi.fn() };
   h.engines.set(sponsor, sponsorEngine);
-  const line = { lineId: saved.intent.typedData.message.lineId, agent: account, stateName: 'OPEN' };
+  const line = { ...openTerms, lineId: saved.intent.typedData.message.lineId, agent: account };
   const host = (wallet: typeof account | typeof sponsor) => <Host client={f.client} profile={PUBLIC_MAINNET} wallet={wallet}
     lineSelectionManaged canShareLine={wallet === sponsor} lineId={line.lineId} loadedLine={line}/>;
   const view = render(host(account));
@@ -429,7 +432,7 @@ test('switching from the agent to a separate sponsor closes review and preserves
 
 test('a different agent on the selected line does not block recovery of an earlier paid purchase', async () => {
   const f = fixture();
-  const line = { lineId: `0x${'66'.repeat(32)}`, agent: '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', stateName: 'OPEN' };
+  const line = { ...openTerms, lineId: `0x${'66'.repeat(32)}`, agent: '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' };
   render(<Host client={f.client} lineSelectionManaged profile={PUBLIC_MAINNET} lineId={line.lineId} loadedLine={line}/>);
   await screen.findByText(`original report ${counter}`);
   expect(screen.getByRole('button', { name: 'Save report in this browser' }).hasAttribute('disabled')).toBe(false);
@@ -440,7 +443,7 @@ test('a different agent on the selected line does not block recovery of an earli
 test('only the matching loaded line can require a different agent wallet', () => {
   const f = fixture(0n);
   f.replaceSaved(null);
-  const line = { lineId: `0x${'ab'.repeat(32)}`, agent: '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', stateName: 'OPEN' };
+  const line = { ...openTerms, lineId: `0x${'ab'.repeat(32)}`, agent: '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' };
   const host = (lineId: string, agent = line.agent) => <Host client={f.client} profile={PUBLIC_MAINNET} lineSelectionManaged
     lineId={lineId} loadedLine={{...line, agent}}/>;
   const view = render(host(` 0x${'AB'.repeat(32)} `));
@@ -492,4 +495,85 @@ test('provider timeout returns keyboard focus to the error beside the original p
   await waitFor(() => expect(review.hasAttribute('disabled')).toBe(false));
   expect(f.engine.submit).toHaveBeenCalledTimes(1);
   expect(f.engine.prepare).not.toHaveBeenCalled();
+});
+
+test.each([
+  [{ cumulativePrincipalPaid: 100000n }, 'remaining total limit'],
+  [{ cumulativePrincipalPaid: 50001n }, 'remaining total limit'],
+  [{ availableReserve: 49999n }, 'available reserve'],
+  [{ spentToday: 1n }, 'daily limit'],
+  [{ spendsPaused: true }, 'restricted'],
+  [{ sponsorAllowed: false }, 'restricted'],
+  [{ expiry: 86401n }, 'expired'],
+  [{ stateName: 'DRAWN', principalOutstanding: 50000n }, 'repay'],
+  [{ stateName: 'DEFAULTED' }, 'defaulted'],
+] as const)('a line that cannot cover a new service gives a reason before suggesting another wallet: %o', (change, reason) => {
+  const f = fixture(0n);
+  f.replaceSaved(null);
+  const line = { ...openTerms, lineId: '0x' + 'ab'.repeat(32), agent: '0x' + 'aa'.repeat(20), ...change };
+  const host = (agent: string) => <Host client={f.client} profile={PUBLIC_MAINNET} lineSelectionManaged
+    canShareLine lineId={line.lineId} loadedLine={{ ...line, agent }}/>;
+  const view = render(host(line.agent));
+  for (const agent of [line.agent, account]) {
+    view.rerender(host(agent));
+    expect(screen.queryByText(/switch to the agent wallet/i)).toBeNull();
+    const review = screen.getByRole('button', { name: 'Review service purchase' });
+    expect(review.hasAttribute('disabled')).toBe(true);
+    expect(document.getElementById(review.getAttribute('aria-describedby')!)?.textContent?.toLowerCase()).toContain(reason);
+    fireEvent.submit(review.closest('form')!);
+    expect(f.engine.prepare).not.toHaveBeenCalled();
+  }
+});
+
+test('the exact remaining budget is usable on a new chain day, with the original line still selected', () => {
+  const f = fixture(0n);
+  f.replaceSaved(null);
+  const line = { ...openTerms, lineId: '0x' + 'ab'.repeat(32), agent: account, spentToday: 50000n };
+  const host = (timestamp: bigint) => <Host client={f.client} profile={PUBLIC_MAINNET} lineSelectionManaged
+    lineId={line.lineId} loadedLine={{ ...line, observedTimestamp: timestamp }}/>;
+  const view = render(host(172799n));
+  const review = screen.getByRole('button', { name: 'Review service purchase' });
+  expect(review.hasAttribute('disabled')).toBe(true);
+  view.rerender(host(172800n));
+  expect(review.hasAttribute('disabled')).toBe(false);
+  expect(review.hasAttribute('aria-describedby')).toBe(false);
+});
+
+test('a depleted line still allows recovery of its saved, paid purchase', async () => {
+  const f = fixture();
+  const line = { ...openTerms, lineId: f.engine.load().intent.typedData.message.lineId, agent: account, cumulativePrincipalPaid: 100000n };
+  render(<Host client={f.client} profile={PUBLIC_MAINNET} lineSelectionManaged lineId={line.lineId} loadedLine={line}/>);
+  await screen.findByText('original report ' + counter);
+  expect(f.engine.recover).toHaveBeenCalledTimes(1);
+  expect(f.engine.submit).not.toHaveBeenCalled();
+  expect(screen.getByRole('button', { name: 'Save report in this browser' }).hasAttribute('disabled')).toBe(false);
+});
+
+test('an earlier release purchase takes priority over a suggestion to change wallets', () => {
+  const f = fixture(0n);
+  f.replaceSaved(null);
+  const line = { ...openTerms, lineId: '0x' + 'ab'.repeat(32), agent: '0x' + 'aa'.repeat(20) };
+  render(<Host client={f.client} profile={PUBLIC_MAINNET} lineSelectionManaged otherReleasePending
+    lineId={line.lineId} loadedLine={line}/>);
+  expect(screen.queryByText(/switch to the agent wallet/i)).toBeNull();
+  expect(screen.getByText(/original release/i)).toBeTruthy();
+  const review = screen.getByRole('button', { name: 'Review service purchase' });
+  expect(review.hasAttribute('disabled')).toBe(true);
+  fireEvent.submit(review.closest('form')!);
+  expect(f.engine.prepare).not.toHaveBeenCalled();
+});
+
+test('purchase review waits for the first shared line read without interrupting recovery', () => {
+  const f = fixture(0n);
+  f.replaceSaved(null);
+  const lineId = '0x' + 'aa'.repeat(32);
+  const view = render(<Host client={f.client} profile={PUBLIC_MAINNET} lineSelectionManaged lineLoading lineId={lineId}/>);
+  const review = screen.getByRole('button', {name: 'Review service purchase'});
+  expect(review.hasAttribute('disabled')).toBe(true);
+  expect(document.getElementById(review.getAttribute('aria-describedby')!)?.textContent).toMatch(/Checking the selected line/);
+  fireEvent.submit(review.closest('form')!);
+  expect(f.engine.prepare).not.toHaveBeenCalled();
+  view.rerender(<Host client={f.client} profile={PUBLIC_MAINNET} lineSelectionManaged lineId={lineId}
+    loadedLine={{...openTerms, lineId, agent: account}}/>);
+  expect(review.hasAttribute('disabled')).toBe(false);
 });

@@ -202,3 +202,15 @@ test('clipboard refusal after focus moves does not interrupt a different action'
   expect(screen.getByRole('status').textContent).toBe('Copy the link from the field above.');
   expect(document.activeElement).toBe(next);
 });
+
+test('a fully repaid line with an exhausted total limit offers reclaim without a new spending link', async () => {
+  h.pending = null;
+  h.line.mockResolvedValue({ ...line, spendsPaused: false, cumulativePrincipalPaid: line.lineSpendCap,
+    agent: '0x8888888888888888888888888888888888888888' });
+  mount('/start/line?line=' + lineId);
+  const reclaim = await screen.findByRole('button', { name: 'Review close and reclaim' });
+  expect(reclaim.hasAttribute('disabled')).toBe(false);
+  expect(screen.queryByRole('button', { name: 'Copy line link' })).toBeNull();
+  expect(screen.queryByLabelText('Send this link to your agent')).toBeNull();
+  expect(screen.getByText(/remaining total limit cannot cover this service/i)).toBeTruthy();
+});

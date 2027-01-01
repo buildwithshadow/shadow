@@ -8,6 +8,7 @@ import {
 } from "viem";
 import abi from "../scripts/float-mainnet-abi.json" with { type: "json" };
 import { SETTLED_MAINNET_CANDIDATE } from "../settledMainnetCandidate.mjs";
+import { lineBudgetIssue } from "./lineBudget.mjs";
 import { readBoundedJson } from "./boundedResponse.mjs";
 
 // Wallet libraries can wrap an EIP-1193 rejection in several cause objects.
@@ -361,17 +362,29 @@ function createPurchase({
         /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(requestId),
       "A stable service request ID is required.",
     );
-    const line = await read("lines", [lineId]);
+    // A manually entered ID may have no displayed snapshot. Validate new
+    // authorizations on one block without changing saved purchase recovery.
+    const block = await client.getBlock();
+    const [line, paused, minimum] = await Promise.all([
+      read("lines", [lineId], block.number),
+      read("spendsPaused", [], block.number),
+      read("minimumRepaymentWindow", [], block.number),
+    ]);
     assert(
       same(line.agent, account),
       "This wallet is not the agent authorized by the sponsor.",
     );
     assert(
-      Number(line.state) === 1,
+      Number(line.state) === 1 && line.principalOutstanding === 0n,
       "Funding line must be open with no outstanding purchase.",
     );
+    const [active, allowed] = await Promise.all([
+      read("activeLineId", [line.sponsor, account], block.number),
+      read("sponsorAllowed", [line.sponsor], block.number),
+    ]);
+    assert(paused === false && allowed === true, "New purchases are currently restricted.");
     assert(
-      same(await read("activeLineId", [line.sponsor, account]), lineId),
+      same(active, lineId),
       "Funding line was replaced.",
     );
     const principal = BigInt(config.principal);
@@ -381,8 +394,8 @@ function createPurchase({
         principal <= line.availableReserve,
       "Insufficient authorized funding.",
     );
-    const block = await client.getBlock();
-    const minimum = await read("minimumRepaymentWindow");
+    const issue = lineBudgetIssue(line, principal, block.timestamp);
+    assert(!issue, issue);
     const signatureExpiry = block.timestamp + 600n;
     // Give the purchase the sponsor-authorized window, capped by line expiry.
     // The earliest possible execution is now; later execution only widens its
@@ -401,7 +414,7 @@ function createPurchase({
       sponsor: line.sponsor,
       lineId,
       lineEpoch: line.epoch,
-      termsHash: await read("currentTermsHash", [lineId, provider]),
+      termsHash: await read("currentTermsHash", [lineId, provider], block.number),
       provider,
       endpointHash: textHash(config.endpoint),
       principal,
@@ -483,11 +496,18 @@ function createPurchase({
       // This runs inside both wallet/purchase locks and uses the record loaded
       // there, rather than the UI's earlier copy of its line or receipt.
       const submissionBlock = await client.getBlock();
-      const submissionLine = await read('lines', [intent.typedData.message.lineId], submissionBlock.number);
+      const [submissionLine, paused, allowed] = await Promise.all([
+        read('lines', [intent.typedData.message.lineId], submissionBlock.number),
+        read('spendsPaused', [], submissionBlock.number),
+        read('sponsorAllowed', [intent.typedData.message.sponsor], submissionBlock.number),
+      ]);
       assert(Number(submissionLine.state) === 1, 'Funding line is not open. No signature was requested.');
       assert(same(submissionLine.agent, account) && same(submissionLine.sponsor, intent.typedData.message.sponsor)
         && BigInt(submissionLine.epoch) === BigInt(intent.typedData.message.lineEpoch), 'Funding line identity changed. Review the current purchase before signing.');
       assert(submissionBlock.timestamp < BigInt(intent.typedData.message.signatureExpiry), 'The saved purchase authorization expired. Resolve it before preparing another.');
+      assert(paused === false && allowed === true, 'New purchases are currently restricted.');
+      const issue = lineBudgetIssue(submissionLine, BigInt(config.principal), submissionBlock.timestamp);
+      assert(!issue, issue);
       checkReview();
       if (record.stage === "prepared") {
         const signature = await wallet.request({

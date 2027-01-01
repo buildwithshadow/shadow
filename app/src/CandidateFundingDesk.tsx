@@ -1,3 +1,5 @@
+import { otherPurchaseRelease, type MainnetRelease } from './mainnetRelease';
+import { servicePurchaseIssue } from './lineLifecycle';
 import { LineLifecycle, useCycleReportChecks } from './FundingCycleTracker';
 import { ARC_TESTNET_RPC_URL } from "../arcTestnetNetwork.mjs";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
@@ -72,6 +74,8 @@ export function CandidateFundingDesk({ deployment = LEGACY_FUNDING, service, mai
     if (busy || prepared || submitting.current) return;
     invalidate(); setProviderAgreed(false);
     const query = new URLSearchParams(location.search);
+    // A bare line URL selected the earlier contract. Keep it even when setup removes the line.
+    if (mainnetRelease) query.set('deployment', mainnetRelease);
     query.delete('step'); query.delete('role'); query.delete('view');
     if (next === 'setup' || next === 'review') {
       const agent = selectedAgent ?? form.agent;
@@ -147,6 +151,8 @@ export function CandidateFundingDesk({ deployment = LEGACY_FUNDING, service, mai
   const busyOwner = useMemo(() => createBusyOwner(setBusyState), [setBusyState]);
   const setBusy = busyOwner.set;
   const [unresolvedPurchase, setUnresolvedPurchase] = useState(false);
+  const [otherRecord, setOtherRecord] = useState<{ account: Address; release: MainnetRelease } | null>(null);
+  const recoveryRelease = otherRecord && otherRecord.account === account ? otherRecord.release : null;
   const [focusPurchase, setFocusPurchase] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -291,15 +297,20 @@ export function CandidateFundingDesk({ deployment = LEGACY_FUNDING, service, mai
   }, [loadedLineId, lineViewRevision, account, chainId, mode, busy, prepared, pending, journalError, gatewayHeld, client, readCandidateLine]);
 
   const checkUnresolvedPurchase = useCallback(() => {
+    setOtherRecord(null);
     if (!service || !account) { setUnresolvedPurchase(false); return; }
     try {
       assertPurchaseResolved(account, window.localStorage, deployment.chainId);
       setUnresolvedPurchase(false);
     } catch {
-      // gatewayFundingGuard.ts belongs to the co-founder and exports only the asserting form, so catching it reuses his exact fail-closed rule instead of duplicating it.
       setUnresolvedPurchase(true);
+      if (!mainnetRelease) return;
+      try {
+        const release = otherPurchaseRelease(mainnetRelease, account, window.localStorage);
+        if (release) setOtherRecord({ account, release });
+      } catch { /* Unreadable storage keeps the existing hold without guessing a release. */ }
     }
-  }, [account, deployment.chainId, service]);
+  }, [account, deployment.chainId, mainnetRelease, service]);
 
   useEffect(() => {
     checkUnresolvedPurchase();
@@ -821,8 +832,8 @@ export function CandidateFundingDesk({ deployment = LEGACY_FUNDING, service, mai
   const defaultable = line && isSponsor && line.stateName === "DRAWN" && line.principalOutstanding > 0n && line.observedTimestamp >= line.dueAt;
   const reclaimable = line && isSponsor && ((line.stateName === "OPEN" && line.principalOutstanding === 0n) ||
     (line.stateName === "DEFAULTED" && line.availableReserve + line.recoveryAvailable > 0n));
-  const shareable = Boolean(service && line && isSponsor && line.stateName === "OPEN" && line.expiry > line.observedTimestamp &&
-    line.sponsorAllowed && !line.spendsPaused);
+  const serviceIssue = service && line ? servicePurchaseIssue(line, BigInt(service.principal)) : null;
+  const shareable = Boolean(service && line && isSponsor && !serviceIssue && !recoveryRelease);
   const openBlocker = !account ? "Connect your wallet to review and fund." : !correctNetwork ? `Switch to ${network} to continue.`
     : gatewayHeld ? "Resolve Gateway funding above before opening a line." : pending ? "Check the previous transaction above before funding." : journalError ? "Transaction recovery is unavailable in this browser. See the message above."
     : snapshot?.openingsPaused ? "New lines are currently paused."
@@ -939,7 +950,10 @@ export function CandidateFundingDesk({ deployment = LEGACY_FUNDING, service, mai
           <div><dt>Remaining total limit</dt><dd>{usdc(remaining)} <small>USDC</small></dd></div>
         </dl>
         <LineLifecycle deployment={deployment} line={line} reports={cycleReports} busy={Boolean(busy)} />
-        <p>{line.stateName === "CLOSED" ? "This line is closed and cannot fund another purchase. Open a new line if you want to provide another budget." : line.stateName === "DEFAULTED" ? "This line is defaulted and cannot fund another purchase." : "Repay a purchase in full before the next one. Repayment restores reserve; it does not reset the total purchase limit."}</p>
+        <p>{line.stateName === "CLOSED" ? "This line is closed and cannot fund another purchase. Open a new line if you want to provide another budget."
+          : line.stateName === "DEFAULTED" ? "This line is defaulted and cannot fund another purchase."
+          : line.stateName === "OPEN" && serviceIssue && line.expiry > line.observedTimestamp && line.sponsorAllowed && !line.spendsPaused ? serviceIssue
+          : "Repayment restores the reserve but does not reset the total purchase limit."}</p>
         {line.stateName === "DEFAULTED" && <p className="fundingCallout">Repayment supports sponsor recovery. This defaulted line will not reopen. Recoverable funds: {usdc(line.availableReserve + line.recoveryAvailable)} USDC.</p>}
         {line.principalOutstanding > 0n && <p>Repayment due: <strong>{when(line.dueAt)}</strong>. The obligation remains if service delivery is unresolved.</p>}
         {line.expiry <= line.observedTimestamp && <p className="fundingCallout">The line has expired for new purchases. Existing debt and eligible reclaim remain.</p>}
@@ -963,11 +977,11 @@ export function CandidateFundingDesk({ deployment = LEGACY_FUNDING, service, mai
             <div><dt>Line daily limit</dt><dd>{usdc(line.dailySpendCap)} USDC</dd></div><div><dt>Line epoch</dt><dd>{line.epoch.toString()}</dd></div></dl>
           <p>{service ? "The agent buys the service below, signing with its own wallet; this line pays the price. This section manages funding, repayment and reclaim." : <>The agent signs a purchase and an executor submits it using the <a href="https://github.com/buildwithshadow/shadow/blob/main/docs/SHADOW_FLOAT_MAINNET_PARTICIPANT_TOOLS.md" target="_blank" rel="noreferrer">candidate participant tools</a>. This page manages funding, repayment and reclaim.</>}</p>
         </details>
-        {service && supportsExistingCircleHandoff(deployment) && <CircleAgentHandoff key={line.lineId} lineId={line.lineId} agent={line.agent} lineState={line.stateName} debt={line.principalOutstanding} spendingAvailable={line.stateName === "OPEN" && line.principalOutstanding === 0n && line.sponsorAllowed && !line.spendsPaused && line.observedTimestamp < line.expiry && line.availableReserve >= BigInt(service.principal) && line.lineSpendCap - line.cumulativePrincipalPaid >= BigInt(service.principal)} route={mainnet ? 'guarded-mainnet' : guardedTestnet ? 'guarded-testnet' : 'public-testnet'} />}
+        {service && supportsExistingCircleHandoff(deployment) && <CircleAgentHandoff key={line.lineId} lineId={line.lineId} agent={line.agent} lineState={line.stateName} debt={line.principalOutstanding} spendingAvailable={!serviceIssue} route={mainnet ? 'guarded-mainnet' : guardedTestnet ? 'guarded-testnet' : 'public-testnet'} />}
       </div>}
     </section>;
   const purchasePanel = service && <div className="fundingSlot" ref={purchaseSlot} hidden={guided ? journeyStep !== 'purchase' : role === "sponsor"}><PublicPurchase active={!guided || journeyStep === 'purchase'} account={account} correctNetwork={correctNetwork} deployment={deployment} service={service}
-      client={client} busy={busy} setBusy={setBusy} fundingPending={Boolean(pending || journalError || gatewayHeld)} onPurchaseChanged={refreshPurchaseLine} onDeliveryChecked={deliveryChecked} lineId={lineId} onLineIdChange={updateLineId} loadedLine={line} canShareLine={shareable} lineSelectionManaged={mainnet && deployment.selfRegistration} /></div>;
+      client={client} busy={busy} setBusy={setBusy} fundingPending={Boolean(pending || journalError || gatewayHeld)} onPurchaseChanged={refreshPurchaseLine} onDeliveryChecked={deliveryChecked} lineId={lineId} onLineIdChange={updateLineId} loadedLine={line} lineLoading={lineLoading} canShareLine={shareable} otherReleasePending={Boolean(recoveryRelease)} lineSelectionManaged={mainnet && deployment.selfRegistration} /></div>;
   const transactionDialog = <dialog ref={dialog} className="fundingDialog" data-action={prepared?.kind} role="alertdialog" aria-labelledby="funding-review-title" aria-describedby="funding-review-description" tabIndex={-1}
       onCancel={(event) => { if (submitting.current) event.preventDefault(); else setPrepared(null); }}
       onKeyDown={(event) => {
@@ -1086,8 +1100,17 @@ export function CandidateFundingDesk({ deployment = LEGACY_FUNDING, service, mai
 
     {service && <div role="status">
       {account && unresolvedPurchase && <div className="fundingPurchaseStatus">
-        <p>A purchase is unresolved. Check it before starting anything new.</p>
-        <button type="button" disabled={Boolean(busy)} onClick={() => { invalidate(); setMode("manage"); setRole("agent"); setFocusPurchase(true); }}>Check payment &amp; recover result</button>
+        <p>{recoveryRelease
+          ? `Your saved purchase is on the ${recoveryRelease === 'legacy' ? 'earlier' : 'current'} mainnet release. Keep this wallet connected to check it there.`
+          : 'A purchase is unresolved. Check it before starting anything new.'}</p>
+        <button type="button" disabled={Boolean(busy || prepared)} onClick={() => {
+          if (busy || prepared || submitting.current) return;
+          if (recoveryRelease) {
+            navigate(`/mainnet?deployment=${recoveryRelease}&role=agent`);
+            return;
+          }
+          invalidate(); setMode("manage"); setRole("agent"); setFocusPurchase(true);
+        }}>Check payment &amp; recover result</button>
       </div>}
     </div>}
 
