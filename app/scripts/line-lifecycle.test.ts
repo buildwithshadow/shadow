@@ -10,9 +10,20 @@ test('a closed unused line does not become a completed purchase or repaid loan',
   assert.equal(summary.stages[3].state, 'none');
   assert.equal(summary.reclaimAmount, null);
 });
+test('unused and repaid open lines do not ask sponsors to repay again', () => {
+  for (const spent of [0n, 5000n]) {
+    const summary = createCycleSummary(deployment, { ...line, state: 1, stateName: 'OPEN', availableReserve: line.reserveCap, cumulativePrincipalPaid: spent });
+    assert.equal(summary.stages[4].state, 'pending');
+    assert.match(summary.stages[4].detail, /sponsor can review closure/i);
+    assert.doesNotMatch(summary.stages[4].detail, /repay/i);
+    assert.equal(summary.reclaimAmount, null);
+    if (spent === 0n) assert.doesNotMatch(summary.stages[2].detail, /recover/i);
+  }
+});
 test('partial repayment remains pending and does not imply delivery or closure', () => {
   const summary = createCycleSummary(deployment, { ...line, state: 2, stateName: 'DRAWN', principalOutstanding: 3000n });
   assert.equal(summary.line.principalRepaid, '2000');
+  assert.match(summary.stages[4].detail, /repay/i);
   assert.equal(summary.stages[3].state, 'pending');
   assert.equal(summary.stages[4].state, 'pending');
   assert.equal(summary.stages[2].state, 'unknown');

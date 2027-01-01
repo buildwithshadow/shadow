@@ -61,12 +61,15 @@ export function createCycleSummary(deployment: CandidateDeployment, line: Candid
     { title: 'Purchases', state: spent > 0n ? 'observed' : 'none', detail: spent > 0n ? `${money(spent)} paid to providers in total.` : 'No purchase recorded in this line state.' },
     { title: 'Delivery', state: reports.length ? 'checked' : 'unknown', detail: reports.length
       ? `${reports.length} report receipt${reports.length === 1 ? '' : 's'} rechecked during this visit. These checks do not establish full delivery coverage or share the balance snapshot time.`
+      : spent === 0n ? 'No paid purchase appears in this snapshot.'
       : 'Not checked in this visit. Open or recover the original report in service records.' },
     { title: 'Repayment', state: spent === 0n ? 'none' : line.principalOutstanding > 0n ? 'pending' : 'observed', detail: spent === 0n
       ? 'No purchase debt to repay.' : `${money(repaid)} of principal repaid; ${money(line.principalOutstanding)} still owed.` },
     { title: 'Closure', state: line.stateName === 'CLOSED' ? 'observed' : 'pending', detail: line.stateName === 'CLOSED'
       ? 'Line closed. See transaction history for the amount returned to the sponsor.'
-      : line.stateName === 'DEFAULTED' ? 'Defaulted. Eligible recovery claims and repayment remain separate actions.' : 'Line not closed. Repay outstanding debt before eligible close and reclaim.' },
+      : line.stateName === 'DEFAULTED' ? 'Defaulted. Eligible recovery claims and repayment remain separate actions.'
+      : line.principalOutstanding > 0n ? 'Repay the outstanding debt before closing this line.'
+      : 'No debt remains. The sponsor can review closure and reclaim.' },
   ];
   return {
     kind: 'shadow.funding-cycle-summary', version: 1,

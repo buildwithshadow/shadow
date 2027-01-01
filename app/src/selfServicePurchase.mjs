@@ -319,7 +319,9 @@ function createPurchase({
       }
       assert(
         response.ok,
-        `Provider unavailable (${response.status}). Keep the original purchase and retry recovery.`,
+        beforeAcceptance
+          ? `Provider check failed (${response.status}). No payment transaction was requested by this attempt. Choose “Review saved purchase” to check the same request.`
+          : `Provider unavailable (${response.status}). Keep the original purchase and retry recovery.`,
       );
       return readBoundedJson(response);
     }
@@ -504,10 +506,16 @@ function createPurchase({
       await checkPurchasing(submissionLine, BigInt(config.principal), submissionBlock);
       checkReview();
       if (record.stage === "prepared") {
-        const signature = await wallet.request({
-          method: "eth_signTypedData_v4",
-          params: [account, intent.externalSignerTypedData],
-        });
+        let signature;
+        try {
+          signature = await wallet.request({
+            method: "eth_signTypedData_v4",
+            params: [account, intent.externalSignerTypedData],
+          });
+        } catch (cause) {
+          if (!walletRejected(cause)) throw cause;
+          throw Object.assign(new Error("The purchase signature was declined. No payment transaction was requested. Choose “Review saved purchase” to continue.", { cause }), { code: 4001 });
+        }
         checkReview();
         await connected();
         assert(
