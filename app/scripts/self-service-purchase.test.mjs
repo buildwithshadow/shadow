@@ -216,10 +216,32 @@ test("expired authorization and a changed wallet network cannot continue a readi
   await assert.rejects(second.submit(),/network|testnet/i);
   assert.equal(switched.acceptanceRequests.length,1);assert.equal(switched.counts().sends,0);
 });
+test("a declined signature directs the agent to the same unpaid review", async () => {
+  const h = setup();
+  const flow = h.create();
+  const saved = await flow.prepare(lineId, 'declined-signature');
+  h.wallet.request = async () => { throw Object.assign(new Error('Cancelled'), {code: 4001}); };
+  await assert.rejects(flow.submit(), /signature was declined.*No payment transaction was requested.*Review saved purchase/);
+  assert.equal(flow.load().intent.digest, saved.intent.digest);
+  assert.equal(flow.load().stage, 'prepared');
+  assert.equal(h.acceptanceRequests.length, 0);
+  assert.equal(h.counts().sends, 0);
+});
+
+test("a missing signature response is not described as a wallet refusal", async () => {
+  const h = setup(), flow = h.create();
+  await flow.prepare(lineId, 'interrupted-signature');
+  h.wallet.request = async () => { throw Error('Wallet disconnected'); };
+  await assert.rejects(flow.submit(), /Wallet disconnected/);
+  assert.equal(h.counts().sends, 0);
+  assert.equal(h.acceptanceRequests.length, 0);
+});
+
 test("provider policy refusals do not automatically retry or request a payment", async () => {
   const h=setup({acceptanceResponses:[new Response('',{status:422})],wait:async()=>assert.fail('must not retry a refusal')});
   const flow=h.create();await flow.prepare(lineId,'readiness-refused');
-  await assert.rejects(flow.submit(),/422/);
+  await assert.rejects(flow.submit(), /422.*No payment transaction was requested.*Review saved purchase/);
+  assert.equal(flow.load().stage, 'prepared');
   assert.equal(h.acceptanceRequests.length,1);assert.equal(h.counts().sends,0);
 });
 test("wallet purchase needs no enrollment token and persists the attempt before an ambiguous response", async () => {
