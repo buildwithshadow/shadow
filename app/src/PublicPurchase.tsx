@@ -10,16 +10,20 @@ import { assertGatewayFundingResolved, assertCandidateFundingResolved, assertPur
 import { createSelfServicePurchase, createGuardedMainnetPurchase, createSettledMainnetPurchase, type PurchaseRecord } from './selfServicePurchase.mjs';
 
 export interface PublicService { name: string; provider: Address; endpoint: string; providerUrl: string; principal: string; sourcePayment: string; requestKind?: 'arc-wallet' }
-export function PublicPurchase({ account, correctNetwork, deployment, service, client, busy, setBusy, fundingPending, lineId, onLineIdChange, onPurchaseChanged, onDeliveryChecked, loadedLine = null, active = true, lineSelectionManaged = false }: {
+export function PublicPurchase({ account, correctNetwork, deployment, service, client, busy, setBusy, fundingPending, lineId, onLineIdChange, onPurchaseChanged, onDeliveryChecked, loadedLine = null, canShareLine = false, active = true, lineSelectionManaged = false }: {
   account: Address | null; correctNetwork: boolean; deployment: CandidateDeployment; service: PublicService; client: PublicClient;
-  busy: string; setBusy(value: string): void; fundingPending: boolean; lineId: string; onLineIdChange(value: string): void; onPurchaseChanged(lineId: string, transactionHash?: Hex): Promise<void>; onDeliveryChecked?: (check: CycleReportCheck) => void; loadedLine?: Pick<CandidateLine, 'lineId' | 'stateName'> | null; active?: boolean; lineSelectionManaged?: boolean;
+  busy: string; setBusy(value: string): void; fundingPending: boolean; lineId: string; onLineIdChange(value: string): void; onPurchaseChanged(lineId: string, transactionHash?: Hex): Promise<void>; onDeliveryChecked?: (check: CycleReportCheck) => void; loadedLine?: Pick<CandidateLine, 'lineId' | 'stateName' | 'agent'> | null; canShareLine?: boolean; active?: boolean; lineSelectionManaged?: boolean;
 }) {
-  const closedLine = loadedLine?.stateName === 'CLOSED' && loadedLine.lineId.toLowerCase() === lineId.trim().toLowerCase();
+  const selectedLine = loadedLine?.lineId.toLowerCase() === lineId.trim().toLowerCase() ? loadedLine : null;
+  const closedLine = selectedLine?.stateName === 'CLOSED';
   const mainnet = deployment.chainId === 5042;
   const network = mainnet ? 'Arc mainnet' : 'Arc testnet';
   const currency = mainnet ? 'USDC' : 'test USDC';
   const chain = useMemo(() => candidateChainFor(deployment), [deployment]);
   const [record, setRecord] = useState<PurchaseRecord | null>(null);
+  // A saved purchase belongs to its original line, even if a different line is selected.
+  const requiredAgent = lineSelectionManaged && !record && account && selectedLine?.stateName === 'OPEN' &&
+    selectedLine.agent.toLowerCase() !== account.toLowerCase() ? selectedLine.agent : null;
   const [signingLineError, setSigningLineError] = useState('');
   const [signingLineCheck, setSigningLineCheck] = useState<{key:string; state:number} | null>(null);
   const signingKey = record ? `${record.intent.digest}:${record.stage}` : null;
@@ -215,7 +219,7 @@ export function PublicPurchase({ account, correctNetwork, deployment, service, c
   }, [engine, record?.intent.digest, active, correctNetwork, busy, needsRecovery, location.key, documentVisible, recoveryEpoch]);
 
   async function action(kind: 'prepare' | 'submit' | 'recover' | 'archive') {
-    if (!engine || ((kind === 'prepare' && closedLine) || (kind === 'submit' && recordLineClosed)) || inFlight.current || recoveryWalletBusy(walletWorkKey) || busy || !correctNetwork || (refused && (kind === 'prepare' || kind === 'submit')) || (kind === 'submit' && !signable) || (fundingPending && (kind === 'prepare' || kind === 'submit'))) return;
+    if (!engine || ((kind === 'prepare' && (closedLine || requiredAgent)) || (kind === 'submit' && recordLineClosed)) || inFlight.current || recoveryWalletBusy(walletWorkKey) || busy || !correctNetwork || (refused && (kind === 'prepare' || kind === 'submit')) || (kind === 'submit' && !signable) || (fundingPending && (kind === 'prepare' || kind === 'submit'))) return;
     inFlight.current = true; beginRecoveryWalletWork(walletWorkKey);
     const current = revision.current;
     let recoveryFailed = false;
@@ -359,10 +363,12 @@ export function PublicPurchase({ account, correctNetwork, deployment, service, c
       <li data-state={refused || record?.stage === 'delivered' && result ? 'current' : 'upcoming'} aria-current={refused || record?.stage === 'delivered' && result ? 'step' : undefined}><span className="purchaseStepNumber" aria-hidden="true">6</span><span className="purchaseStepLabel">Recover or archive</span></li>
     </ol>}
     {blocker && <p id="purchase-blocker" role="status">{blocker}</p>}
+    {requiredAgent && !blocker && <p id="purchase-agent-hint" role="status">To buy on this line, switch to the agent wallet <code>{requiredAgent}</code>.
+      {canShareLine && <> Or go up to <strong>Funding line overview</strong> and copy the link under <strong>Send this link to your agent</strong>.</>}</p>}
     {!record && !completedView && <form onSubmit={event => { event.preventDefault(); void action('prepare'); }}>
       {!lineSelectionManaged && <div className="fundingField"><label htmlFor="purchase-line">Funding line ID</label>
         <input id="purchase-line" value={lineId} onChange={event => onLineIdChange(event.target.value)} required disabled={Boolean(busy)} autoComplete="off" spellCheck={false} />
-      </div>}{lineSelectionManaged && <p>Selected line <code>{lineId || "Choose a funding line above"}</code></p>}<button type="submit" className="fundingPrimary" disabled={disabled || !lineId.trim()} aria-describedby={blocker ? 'purchase-blocker' : undefined}>Review service purchase</button>
+      </div>}{lineSelectionManaged && <p>Selected line <code>{lineId || "Choose a funding line above"}</code></p>}<button type="submit" className="fundingPrimary" disabled={disabled || Boolean(requiredAgent) || !lineId.trim()} aria-describedby={blocker ? 'purchase-blocker' : requiredAgent ? 'purchase-agent-hint' : undefined}>Review service purchase</button>
     </form>}
     {completedView && <dl className="fundingDetails"><div><dt>Closed line</dt><dd><code>{lineId}</code></dd></div></dl>}
     {record && <>
@@ -381,12 +387,12 @@ export function PublicPurchase({ account, correctNetwork, deployment, service, c
     <div aria-live="polite">{notice && <p role="status">{notice}</p>}{!record && errorAlert}{signingLineError && <p className="fundingError" role="alert">{signingLineError}</p>}</div>
     {automaticChecking && <p role="status">Automatic checks are running for the original payment and report. These checks never send another payment.</p>}
     {result && record && account && <VerifiedServiceReport text={result} record={record} account={account} chainId={deployment.chainId} />}
-    <section aria-labelledby="report-history-title">
+    <section className="purchaseHistory" aria-labelledby="report-history-title">
       <h3 id="report-history-title">Reports saved in this browser</h3>
       <p>{completedView ? 'Reports for this line from this browser’s recent history.' : 'Up to 20 completed reports for this wallet, network and service.'} Opening a report rechecks its payment and signed result. Clearing site data removes local history.</p>
-      {visibleHistory.length ? <ul>{visibleHistory.map(item => <li key={item.intent.digest}><div className="fundingActions">
-        <button type="button" disabled={recoveryDisabled || historyBusy} onClick={() => void openArchived(item.intent.digest)}>Open report {item.intent.digest.slice(0,10)}…{item.intent.digest.slice(-4)}</button>
-        <button type="button" disabled={recoveryDisabled || historyBusy} onClick={() => void portableReport('download',item.intent.digest)}>Download report receipt {item.intent.digest.slice(0,10)}…{item.intent.digest.slice(-4)}</button>
+      {visibleHistory.length ? <ul role="list">{visibleHistory.map(item => <li key={item.intent.digest}><div className="fundingActions">
+        <button type="button" disabled={recoveryDisabled || historyBusy} onClick={() => void openArchived(item.intent.digest)}>Open report <code>{item.intent.digest.slice(0,10)}…{item.intent.digest.slice(-4)}</code></button>
+        <button type="button" disabled={recoveryDisabled || historyBusy} onClick={() => void portableReport('download',item.intent.digest)}>Download report receipt <code>{item.intent.digest.slice(0,10)}…{item.intent.digest.slice(-4)}</code></button>
       </div></li>)}</ul> : <p>{account ? completedView ? 'No report for this line is saved in this browser’s recent history.' : 'No completed reports are archived for this wallet and service.' : 'Connect the purchase wallet to view reports saved in this browser.'}</p>}
       <div className="fundingField"><label htmlFor="report-receipt-file">Import a completed report receipt</label>
         <input id="report-receipt-file" type="file" accept=".json,application/json" disabled={recoveryDisabled || historyBusy}
