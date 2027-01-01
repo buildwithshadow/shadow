@@ -487,9 +487,14 @@ test('provider timeout returns keyboard focus to the error beside the original p
   fireEvent.click(review);
   fireEvent.click(await screen.findByRole('button', { name: 'Sign & submit in wallet' }));
   const alert = await screen.findByRole('alert');
-  expect(document.activeElement).toBe(alert);
+  expect(alert.textContent).toBe('The provider is still temporarily unavailable.');
+  // The alert can render before the effect closes the dialog and moves focus.
+  await waitFor(() => {
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(document.activeElement).toBe(alert);
+    expect(review.hasAttribute('disabled')).toBe(false);
+  });
   expect(alert.nextElementSibling?.contains(review)).toBe(true);
-  await waitFor(() => expect(review.hasAttribute('disabled')).toBe(false));
   expect(f.engine.submit).toHaveBeenCalledTimes(1);
   expect(f.engine.prepare).not.toHaveBeenCalled();
 });
