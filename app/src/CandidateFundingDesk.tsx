@@ -360,6 +360,8 @@ export function CandidateFundingDesk({ deployment = LEGACY_FUNDING, service, mai
 
   function invalidate() {
     selectedPurchaseFocus.current = null;
+    // A superseded confirmation read can no longer finish for this wallet.
+    setLineLoading(false);
     revision.current += 1;
     setPrepared(null);
     setReviewInput(null);

@@ -249,3 +249,27 @@ test.each(['settled','legacy'] as const)('recovery from %s leads to the original
   expect(window.localStorage.getItem(key)).toBe(saved);
   expect((window.ethereum!.request as any).mock.calls.every(([r]:any)=>['eth_accounts','eth_chainId'].includes(r.method))).toBe(true);
 });
+
+test('switching wallets during the confirmed line refresh releases the old loading state', async () => {
+  let active = account;
+  let changed!: () => void;
+  let finish!: (value: any) => void;
+  const agent = '0x8888888888888888888888888888888888888888';
+  const other = '0x' + '66'.repeat(32);
+  Object.defineProperty(window, 'ethereum', { configurable: true, value: {
+    request: vi.fn(async ({method}) => method === 'eth_accounts' ? [active] : '0x13b2'),
+    on: (event: string, handler: () => void) => { if (event === 'accountsChanged') changed = handler; },
+  }});
+  h.pending = {kind: 'open', account, nonce: '1', txHash, lineId, chainId: 5042};
+  h.line.mockImplementationOnce(() => new Promise(resolve => {finish = resolve;}))
+    .mockResolvedValue({...line, agent, lineId: other, spendsPaused: false, availableReserve: 75000n});
+  mount('/mainnet?deployment=settled&role=agent');
+  await screen.findByText(/Updating the funding line from the chain/);
+  await act(async () => { active = agent; changed(); });
+  await act(async () => { finish(line); });
+  fireEvent.change(screen.getByLabelText('Funding line ID'), {target: {value: other}});
+  fireEvent.click(screen.getByRole('button', {name:'Load line'}));
+  await screen.findByText('Loaded reserve: 75000');
+  expect(screen.queryByText(/Updating the funding line from the chain/)).toBeNull();
+  expect(h.reconcile).toHaveBeenCalledTimes(1);
+});

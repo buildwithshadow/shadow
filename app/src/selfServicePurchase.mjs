@@ -352,6 +352,15 @@ function createPurchase({
     );
     return file.typedData.message;
   }
+  // The RPC queue is serial. Stop at the first failed read so a retry never
+  // waits behind checks left over from an abandoned review.
+  async function checkPurchasing(line, price, block) {
+    const issue = lineBudgetIssue(line, price, block.timestamp);
+    assert(!issue, issue);
+    const restricted = "New purchases are currently restricted.";
+    assert((await read("spendsPaused", [], block.number)) === false, restricted);
+    assert((await read("sponsorAllowed", [line.sponsor], block.number)) === true, restricted);
+  }
   async function prepare(lineId, requestId) {
     lineId = typeof lineId === "string" ? lineId.trim() : lineId;
     assert(typeof lineId === "string" && /^0x[0-9a-fA-F]{64}$/.test(lineId), "Use the full funding line ID (0x followed by 64 hexadecimal characters).");
@@ -365,11 +374,7 @@ function createPurchase({
     // A manually entered ID may have no displayed snapshot. Validate new
     // authorizations on one block without changing saved purchase recovery.
     const block = await client.getBlock();
-    const [line, paused, minimum] = await Promise.all([
-      read("lines", [lineId], block.number),
-      read("spendsPaused", [], block.number),
-      read("minimumRepaymentWindow", [], block.number),
-    ]);
+    const line = await read("lines", [lineId], block.number);
     assert(
       same(line.agent, account),
       "This wallet is not the agent authorized by the sponsor.",
@@ -378,15 +383,6 @@ function createPurchase({
       Number(line.state) === 1 && line.principalOutstanding === 0n,
       "Funding line must be open with no outstanding purchase.",
     );
-    const [active, allowed] = await Promise.all([
-      read("activeLineId", [line.sponsor, account], block.number),
-      read("sponsorAllowed", [line.sponsor], block.number),
-    ]);
-    assert(paused === false && allowed === true, "New purchases are currently restricted.");
-    assert(
-      same(active, lineId),
-      "Funding line was replaced.",
-    );
     const principal = BigInt(config.principal);
     assert(
       principal > 0n &&
@@ -394,8 +390,12 @@ function createPurchase({
         principal <= line.availableReserve,
       "Insufficient authorized funding.",
     );
-    const issue = lineBudgetIssue(line, principal, block.timestamp);
-    assert(!issue, issue);
+    await checkPurchasing(line, principal, block);
+    assert(
+      same(await read("activeLineId", [line.sponsor, account], block.number), lineId),
+      "Funding line was replaced.",
+    );
+    const minimum = await read("minimumRepaymentWindow", [], block.number);
     const signatureExpiry = block.timestamp + 600n;
     // Give the purchase the sponsor-authorized window, capped by line expiry.
     // The earliest possible execution is now; later execution only widens its
@@ -496,18 +496,12 @@ function createPurchase({
       // This runs inside both wallet/purchase locks and uses the record loaded
       // there, rather than the UI's earlier copy of its line or receipt.
       const submissionBlock = await client.getBlock();
-      const [submissionLine, paused, allowed] = await Promise.all([
-        read('lines', [intent.typedData.message.lineId], submissionBlock.number),
-        read('spendsPaused', [], submissionBlock.number),
-        read('sponsorAllowed', [intent.typedData.message.sponsor], submissionBlock.number),
-      ]);
+      const submissionLine = await read('lines', [intent.typedData.message.lineId], submissionBlock.number);
       assert(Number(submissionLine.state) === 1, 'Funding line is not open. No signature was requested.');
       assert(same(submissionLine.agent, account) && same(submissionLine.sponsor, intent.typedData.message.sponsor)
         && BigInt(submissionLine.epoch) === BigInt(intent.typedData.message.lineEpoch), 'Funding line identity changed. Review the current purchase before signing.');
       assert(submissionBlock.timestamp < BigInt(intent.typedData.message.signatureExpiry), 'The saved purchase authorization expired. Resolve it before preparing another.');
-      assert(paused === false && allowed === true, 'New purchases are currently restricted.');
-      const issue = lineBudgetIssue(submissionLine, BigInt(config.principal), submissionBlock.timestamp);
-      assert(!issue, issue);
+      await checkPurchasing(submissionLine, BigInt(config.principal), submissionBlock);
       checkReview();
       if (record.stage === "prepared") {
         const signature = await wallet.request({

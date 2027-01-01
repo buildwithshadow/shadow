@@ -642,3 +642,19 @@ test('the exact budget works after UTC rollover with all review reads on one blo
   assert.equal(prepared.stage, 'prepared');
   assert.deepEqual(h.counts(), {sends:0, signs:0});
 });
+
+test('a failed line read leaves no following checks queued during preparation or signing', async () => {
+  for (const stage of ['prepare', 'submit']) {
+    const h = setup({mainnet: true}), flow = h.create();
+    const record = stage === 'submit' ? await flow.prepare(lineId, 'first') : null;
+    const calls = [], read = h.client.readContract;
+    h.client.readContract = async args => {
+      if (args.functionName !== 'repaymentBindingVersion') calls.push(args.functionName);
+      if (args.functionName === 'lines') throw Error('Line temporarily unavailable');
+      return read(args);
+    };
+    await assert.rejects(record ? flow.submit(record.intent.digest) : flow.prepare(lineId, 'direct'), /Line temporarily unavailable/);
+    assert.deepEqual(calls, ['lines']);
+    assert.deepEqual(h.counts(), {sends:0, signs:0});
+  }
+});
