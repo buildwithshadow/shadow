@@ -11,6 +11,7 @@ vi.mock('viem', async original => ({ ...await original<any>(), createPublicClien
 vi.mock('../src/PublicPurchase', () => ({ PublicPurchase: ({ loadedLine, onPurchaseChanged }: any) => <><output>Loaded reserve: {loadedLine ? String(loadedLine.availableReserve) : 'none'}</output><button onClick={() => void onPurchaseChanged(lineId, txHash)}>Observe confirmed purchase</button></> }));
 vi.mock('../src/CircleAgentHandoff', () => ({ CircleAgentHandoff: () => null }));
 vi.mock('../src/FundingCycleTracker', () => ({ LineLifecycle: () => null, useCycleReportChecks: () => ({ reports: [], deliveryChecked: () => {} }) }));
+import { FundingShareLink } from '../src/FundingShareLink';
 import { CandidateFundingDesk } from '../src/CandidateFundingDesk';
 import { CANDIDATE_FUNDING } from '../src/candidateFunding';
 const account = '0x1111111111111111111111111111111111111111';
@@ -114,4 +115,90 @@ test('opening a transaction review stops the rest of an in-flight background lin
   expect(h.code).not.toHaveBeenCalled();
   expect(h.kit.prepareCandidateReclaim).toHaveBeenCalledTimes(1);
   expect((window.ethereum!.request as any).mock.calls.every(([request]: any) => ['eth_accounts', 'eth_chainId'].includes(request.method))).toBe(true);
+});
+
+const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+function useClipboard(writeText?: (text: string) => Promise<void>) {
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: writeText ? { writeText } : undefined });
+}
+afterEach(() => {
+  if (originalClipboard) Object.defineProperty(navigator, 'clipboard', originalClipboard);
+  else Reflect.deleteProperty(navigator, 'clipboard');
+});
+
+test('copying an invitation sends only the agent URL to the clipboard and never requests a wallet action', async () => {
+  h.pending = null;
+  const write = vi.fn(async () => {});
+  useClipboard(write);
+  mount('/start/line?ignored=not-for-sharing');
+  fireEvent.click(await screen.findByText('Need a sponsor to fund your agent?'));
+  const link = screen.getByLabelText('Your agent funding link') as HTMLInputElement;
+  expect(link.value).toBe(window.location.origin + '/start/wallet?agent=' + account);
+  expect(write).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole('button', { name: 'Copy invitation link' }));
+  await screen.findByText('Invitation link copied.');
+  expect(write.mock.calls).toEqual([[link.value]]);
+  expect((window.ethereum!.request as any).mock.calls.every(([request]: any) => ['eth_accounts', 'eth_chainId'].includes(request.method))).toBe(true);
+});
+
+test('a sponsor can copy a funded line link without the agent invitation or other URL parameters', async () => {
+  h.pending = null;
+  h.line.mockResolvedValue({ ...line, spendsPaused: false, agent: '0x8888888888888888888888888888888888888888' });
+  const write = vi.fn(async () => {});
+  useClipboard(write);
+  mount('/start/line?line=' + lineId + '&ignored=hidden');
+  const field = await screen.findByLabelText('Send this link to your agent') as HTMLInputElement;
+  expect(field.readOnly).toBe(true);
+  expect(field.value).toBe(window.location.origin + '/start/line?line=' + lineId);
+  fireEvent.click(screen.getByRole('button', { name: 'Copy line link' }));
+  await screen.findByText('Line link copied.');
+  expect(write.mock.calls).toEqual([[field.value]]);
+  expect(h.reconcile).not.toHaveBeenCalled();
+});
+
+test('an unavailable clipboard selects the whole URL and offers manual copying without reporting success', async () => {
+  h.pending = null;
+  useClipboard();
+  mount('/start/line');
+  fireEvent.click(await screen.findByText('Need a sponsor to fund your agent?'));
+  const button = screen.getByRole('button', { name: 'Copy invitation link' });
+  button.focus();
+  fireEvent.click(button);
+  await screen.findByText('Copy the link from the field above.');
+  const field = screen.getByLabelText('Your agent funding link') as HTMLInputElement;
+  expect(document.activeElement).toBe(field);
+  expect(field.selectionStart).toBe(0);
+  expect(field.selectionEnd).toBe(field.value.length);
+  expect(screen.queryByText('Invitation link copied.')).toBeNull();
+});
+
+test('a late copy result cannot mark a different line as copied, and a second click cannot start a concurrent write', async () => {
+  let finish!: () => void;
+  const write = vi.fn(() => new Promise<void>(resolve => { finish = resolve; }));
+  useClipboard(write);
+  const field = (link: string) => <FundingShareLink id="share" label="Link" purpose="line" link={link} />;
+  const { rerender } = render(field('https://example.test/mainnet?line=first'));
+  const copy = screen.getByRole('button', { name: 'Copy line link' });
+  fireEvent.click(copy);
+  expect(copy.getAttribute('aria-disabled')).toBe('true');
+  fireEvent.click(copy);
+  expect(write.mock.calls).toHaveLength(1);
+  rerender(field('https://example.test/mainnet?line=second'));
+  await act(async () => { finish(); });
+  expect(screen.getByRole('status').textContent).toBe('');
+  expect((screen.getByLabelText('Link') as HTMLInputElement).value).toBe('https://example.test/mainnet?line=second');
+});
+
+test('clipboard refusal after focus moves does not interrupt a different action', async () => {
+  let deny!: () => void;
+  useClipboard(() => new Promise<void>((_, reject) => { deny = () => reject(new Error('Denied')); }));
+  render(<><FundingShareLink id="share" label="Link" purpose="line" link="https://example.test/" /><button type="button">Next action</button></>);
+  const copy = screen.getByRole('button', { name: 'Copy line link' });
+  copy.focus();
+  fireEvent.click(copy);
+  const next = screen.getByRole('button', { name: 'Next action' });
+  next.focus();
+  await act(async () => { deny(); });
+  expect(screen.getByRole('status').textContent).toBe('Copy the link from the field above.');
+  expect(document.activeElement).toBe(next);
 });

@@ -2,6 +2,7 @@ import { LineLifecycle, useCycleReportChecks } from './FundingCycleTracker';
 import { ARC_TESTNET_RPC_URL } from "../arcTestnetNetwork.mjs";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
+import { FundingShareLink } from "./FundingShareLink";
 import { FundingJourney } from "./FundingJourneyLayout";
 import { FundingNetworkSelector } from "./FundingNetworkSelector";
 import { observeFundingRoute, prepareFundingContinuation } from "./fundingContinuation";
@@ -910,7 +911,7 @@ export function CandidateFundingDesk({ deployment = LEGACY_FUNDING, service, mai
         </>}
         {lineDiscoveryStatus === "empty" && <>
           <p role="status">No public testnet funding lines were found for this wallet in the available history. A sponsor must open a line for this wallet first. Share this invitation with your sponsor.</p>
-          <div className="fundingField"><label htmlFor="discovery-agent-invite">Sponsor invitation link</label><input id="discovery-agent-invite" readOnly value={`${window.location.origin}${guided ? "/start/wallet" : window.location.pathname}?agent=${account}${releaseQuery}`} /></div>
+          <FundingShareLink id="discovery-agent-invite" label="Sponsor invitation link" purpose="invitation" link={`${window.location.origin}${guided ? "/start/wallet" : window.location.pathname}?agent=${account}${releaseQuery}`} />
         </>}
         {lineDiscoveryStatus === "failed" && <p role="status">The funding line lookup failed. Paste the line ID below to load it.</p>}
       </div>;
@@ -944,9 +945,9 @@ export function CandidateFundingDesk({ deployment = LEGACY_FUNDING, service, mai
         {line.expiry <= line.observedTimestamp && <p className="fundingCallout">The line has expired for new purchases. Existing debt and eligible reclaim remain.</p>}
         {(!line.sponsorAllowed || line.spendsPaused) && <p className="fundingCallout">New purchases are currently restricted. You can still repay and reclaim eligible funds.</p>}
         {shareable &&
-          <div className="fundingField"><label htmlFor="line-share-link">Send this link to your agent</label>
-          <input id="line-share-link" readOnly aria-describedby="line-share-link-hint" value={`${window.location.origin}${guided ? "/start/line" : window.location.pathname}?line=${line.lineId}${releaseQuery}`} />
-          <small id="line-share-link-hint">It opens this page with the line filled in. The agent’s page checks the line again before any payment is sent.</small></div>}
+          <FundingShareLink id="line-share-link" label="Send this link to your agent" purpose="line"
+            link={`${window.location.origin}${guided ? "/start/line" : window.location.pathname}?line=${line.lineId}${releaseQuery}`}
+            hint="It opens this page with the line filled in. The agent’s page checks the line again before any payment is sent." />}
         <div className="fundingActions">
           {defaultable && <button className="fundingPrimary" type="button" disabled={!canWrite} aria-describedby={lineBlocker ? "funding-line-action-hint" : undefined} onClick={() => void review("default")}>Review default</button>}
           {repayable && <button className="fundingPrimary" type="button" disabled={!canWrite} aria-describedby={lineBlocker ? "funding-line-action-hint" : undefined} onClick={() => void review("repay")}>Review full repayment</button>}
@@ -1062,7 +1063,7 @@ export function CandidateFundingDesk({ deployment = LEGACY_FUNDING, service, mai
     {journeyStep === 'fund' && <><section className="fundingPanel"><h2>Your funding plan</h2><dl className="fundingDetails"><div><dt>Agent wallet</dt><dd><code>{form.agent}</code></dd></div><div><dt>Service provider</dt><dd><code>{form.provider}</code></dd></div><div><dt>Reserve to deposit</dt><dd>{form.reserve} test USDC</dd></div><div><dt>Total purchase limit</dt><dd>{form.lineSpendCap} test USDC</dd></div><div><dt>Line daily limit</dt><dd>{form.dailySpendCap} test USDC</dd></div><div><dt>Maximum purchase</dt><dd>{form.providerPerSpendCap} test USDC</dd></div><div><dt>Provider daily limit</dt><dd>{form.providerDailyCap} test USDC</dd></div><div><dt>Funding duration</dt><dd>{form.expiryDays} days</dd></div><div><dt>Repayment window</dt><dd>Up to {form.repaymentHours} hours per purchase</dd></div></dl><details><summary>Service endpoint</summary><code>{form.endpoint}</code></details>
       {riskAcknowledgment}<div className="journeyNext"><button type="button" disabled={Boolean(busy)} onClick={() => goJourney('budget')}>Edit budget</button><button className="fundingPrimary" type="button" disabled={Boolean(busy) || openBlocker !== null || unresolvedPurchase} onClick={() => void review('open')}>Review funding transaction</button></div><p className="journeyHint">{openBlocker ?? 'If an allowance is needed, approve the exact amount first. Opening the line is a separate transaction. A completed allowance stays in place if you cancel the next step.'}</p></section></>}
     {(journeyStep === 'line' || journeyStep === 'purchase') && <>{!account && <section className="fundingPanel"><p>{closedPurchaseView ? 'Connect the wallet used for the purchase to view its saved reports. Viewing history does not request a signature or transaction.' : 'You can look up a line without connecting. Connect when you are ready to sign an action.'}</p>{walletControls}</section>}{account && !correctNetwork && <section className="fundingPanel"><p>Switch to Arc testnet before signing an action.</p><button type="button" disabled={Boolean(busy)} onClick={switchNetwork}>Switch to Arc testnet</button>{networkHelp}</section>}
-      {journeyStep === 'line' && !line && account && <details className="fundingPanel"><summary>Need a sponsor to fund your agent?</summary><p>Share this link with a sponsor. It fills in your connected wallet as the agent. They choose and approve the budget.</p><div className="fundingField"><label htmlFor="agent-invite">Your agent funding link</label><input id="agent-invite" readOnly value={`${window.location.origin}/start/wallet?agent=${account}${releaseQuery}`} /></div></details>}
+      {journeyStep === 'line' && !line && account && <details className="fundingPanel"><summary>Need a sponsor to fund your agent?</summary><p>Share this link with a sponsor. It fills in your connected wallet as the agent. They choose and approve the budget.</p><FundingShareLink id="agent-invite" label="Your agent funding link" purpose="invitation" link={`${window.location.origin}/start/wallet?agent=${account}${releaseQuery}`} /></details>}
       {journeyStep === 'line' && <>{managePanel}{line && <div className="journeyNext"><button className="fundingPrimary" type="button" disabled={Boolean(busy)} onClick={() => goJourney('purchase')}>{line?.stateName === 'CLOSED' ? 'View service reports' : 'Go to service purchase'}</button></div>}</>}
       {journeyStep === 'purchase' && <button type="button" disabled={Boolean(busy)} onClick={() => goJourney('line')}>Back to line overview</button>}
       {journeyStep === 'purchase' && showAgentLineDiscovery && <section className="fundingPanel" aria-labelledby="purchase-discovery-title"><h2 id="purchase-discovery-title">Find your funding line</h2><div className="fundingActions">{lineDiscoveryButtons}</div>{lineDiscoveryResults}</section>}</>}
@@ -1099,7 +1100,7 @@ export function CandidateFundingDesk({ deployment = LEGACY_FUNDING, service, mai
     {service && account && <details className="fundingPanel participantInvite" aria-labelledby="agent-invite-title" hidden={role === "sponsor"}>
       <summary id="agent-invite-title">Ask a sponsor to fund your agent</summary>
       <p>Share this link with your sponsor. It includes your connected wallet as the agent; they review the address and choose the budget themselves.</p>
-      <div className="fundingField"><label htmlFor="agent-funding-link">Your agent funding link</label><input id="agent-funding-link" readOnly value={`${window.location.origin}${guided ? "/start/wallet" : window.location.pathname}?agent=${account}${releaseQuery}`} /></div>
+      <FundingShareLink id="agent-funding-link" label="Your agent funding link" purpose="invitation" link={`${window.location.origin}${guided ? "/start/wallet" : window.location.pathname}?agent=${account}${releaseQuery}`} />
       <button type="button" disabled={Boolean(busy)} onClick={() => { invalidate(); setForm(previous => ({ ...previous, agent: account })); if (workspace) workspacePage("setup", account); else { setMode("open"); setRole("sponsor"); } }}>Use my wallet as the agent</button>
     </details>}
     <div className="fundingModes" aria-label="Funding actions" hidden={role === "agent"}>
